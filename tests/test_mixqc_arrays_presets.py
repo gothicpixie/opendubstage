@@ -166,3 +166,80 @@ def test_overrange_audio_is_measured_not_normalized_and_strict_json():
     assert met["true_peak_dbtp"] == pytest.approx(6.02, abs=0.3)
     assert any("true peak" in p for p in probs)
     json.dumps({"metrics": met, "problems": probs}, allow_nan=False)
+
+
+def _speech_like_noise(seconds=6, seed=512):
+    """Deterministic nonmusical signal for silent-versus-active QC tests."""
+    return (0.02 * np.random.default_rng(seed).standard_normal(SR * seconds)).astype("float32")
+
+
+def test_activity_excludes_zero_frames_without_losing_active_frames():
+    quiet = np.zeros(SR * 4, dtype=np.float32)
+    active = _speech_like_noise(2)
+    assert not mixqc.activity(quiet, SR).any()
+    mask = mixqc.activity(np.concatenate((quiet, active)), SR)
+    assert not mask[:400].any()
+    assert mask[400:].any()
+
+
+@pytest.mark.parametrize("kind", ["file", "array"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_silent_dialogue_has_no_tonal_measurement_or_masking(kind, explicit, tmp_path):
+    bg = _speech_like_noise()
+    dx = np.zeros_like(bg)
+    if kind == "file":
+        def wav(name, x):
+            path = tmp_path / (name + ".wav")
+            sf.write(path, x, SR, subtype="FLOAT")
+            return path
+        mix = wav("mix", bg)
+        dx = wav("silent", dx)
+        bg = wav("background", bg)
+    else:
+        mix = bg
+    cues = None
+    stems = {"background": bg}
+    if explicit:
+        cues = {"cues": [{"role": "dialogue", "start": 0, "end": 6,
+                           "file": dx, "speech_active": [[0, 6]]}]}
+    else:
+        stems["dialogue"] = dx
+    if kind == "file":
+        met, probs = mixqc.qc(mix, cues=cues, stems=stems, log=None)
+    else:
+        met, probs = mixqc.qc_arrays(mix, SR, cues=cues, stems=stems, log=None)
+    assert met["tonal_db"] == {}
+    assert met["counts"]["masking"] == 0
+    assert met["counts"]["tonal"] == 0
+    json.dumps({"metrics": met, "problems": probs}, allow_nan=False)
+
+
+def test_muted_envelope_does_not_manufacture_a_tonal_measurement():
+    source = _speech_like_noise()
+    bg = _speech_like_noise(seed=513)
+    cue = {"role": "dialogue", "start": 0, "end": 6, "file": source,
+           "gain_env": "mute"}
+    sheet = {"cues": [cue], "envelopes": {"mute": {"rate": 100, "values": [0] * 600}}}
+    met, probs = mixqc.qc_arrays(bg, SR, cues=sheet, stems={"background": bg}, log=None)
+    assert met["tonal_db"] == {}
+    json.dumps({"metrics": met, "problems": probs}, allow_nan=False)
+
+
+def test_active_class_retains_tonal_measurement_with_silent_class():
+    dx = _speech_like_noise()
+    met, probs = mixqc.qc_arrays(dx, SR,
+                                 stems={"dialogue:narration": dx, "dialogue:silent": np.zeros_like(dx)},
+                                 log=None)
+    assert set(met["tonal_db"]) == {"narration"}
+    assert np.isfinite(met["tonal_db"]["narration"])
+    json.dumps({"metrics": met, "problems": probs}, allow_nan=False)
+
+
+def test_nonfinite_processing_is_still_rejected():
+    signal = _speech_like_noise()
+    sheet = {"cues": [{"role": "dialogue", "start": 0, "end": 6, "file": signal,
+                       "gain_env": "invalid"}],
+             "envelopes": {"invalid": {"rate": 100, "values": [float("inf")] * 600}}}
+    with np.errstate(over="ignore", invalid="ignore"):
+        with pytest.raises(ValueError, match="nonfinite analysis"):
+            mixqc.qc_arrays(signal, SR, cues=sheet, log=None)
