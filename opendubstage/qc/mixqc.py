@@ -206,8 +206,13 @@ def activity(mono, sr, rel_db=-20.0):
     """Speech-active 10 ms frames of a cue: RMS within rel_db of its loud parts (90th percentile)."""
     hop = sr // FR; n = len(mono) // hop
     if n == 0: return np.zeros(0, bool)
-    db = 10 * np.log10((mono[:n * hop].reshape(n, hop) ** 2).mean(1) + 1e-12)
-    return db > (np.percentile(db, 90) + rel_db)
+    power = (mono[:n * hop].astype(np.float64, copy=False).reshape(n, hop) ** 2).mean(1)
+    if not np.isfinite(power).all():
+        raise ValueError("QC produced nonfinite speech activity; check audio samples")
+    db = 10 * np.log10(power + 1e-12)
+    # The log floor must not turn digital silence into inferred speech,
+    # even when the whole render (and therefore its percentile) is zero.
+    return (power > 0) & (db > (np.percentile(db, 90) + rel_db))
 
 
 def runs(mask):
@@ -560,7 +565,16 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
         if m is None: continue
         n1 = min(len(A["tband"][k]), len(m)); sel = m[:n1]
         if sel.sum() < FR * 5: continue
-        met["tonal_db"][cls] = round(float(10 * np.log10(A["tband"][k][:n1][sel].sum() / (A["full"][k][:n1][sel].sum() + 1e-20))), 2)
+        band_power = float(A["tband"][k][:n1][sel].sum())
+        full_power = float(A["full"][k][:n1][sel].sum())
+        if not (math.isfinite(band_power) and math.isfinite(full_power)) or min(band_power, full_power) < 0:
+            raise ValueError("QC produced invalid tonal analysis values; check audio and cue envelopes")
+        # Explicit speech annotations or a muted/cancelled render can select
+        # frames with no measurable energy. The share is undefined, not zero dB.
+        if band_power == 0 or full_power == 0:
+            continue
+        share_db = 10 * (math.log10(band_power) - math.log10(full_power + 1e-20))
+        met["tonal_db"][cls] = round(share_db, 2)
     if len(met["tonal_db"]) >= 2:
         mean = float(np.mean(list(met["tonal_db"].values())))
         for cls, v in met["tonal_db"].items():
