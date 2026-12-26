@@ -81,7 +81,7 @@ and cue renders may also be used at the same rate. No temporary WAVs are needed.
 3. `dead_air`: sample peak below the floor for longer than allowed; head and tail exempt.
 4. `jump`: momentary max within 1.5 s each side of a voice-to-voice edit; scenes exempt.
 5. `masking`: background (music + ambience) vs dialogue energy in the band while speech is active, median-smoothed over 1 s, speech pauses ≤ 1 s bridged; needs stems or per-cue renders.
-6. `tonal`: presence-band share per dialogue class vs the mean of the classes.
+6. `tonal`: presence-band share per dialogue class vs the mean of the classes. Exact-zero frames do not infer speech; a class with no measurable full-band or presence-band energy (including explicitly annotated silent or muted dialogue) has no tonal entry, not a fabricated dB value. Invalid nonfinite analysis still fails.
 7. `click`: max |x[n] − x[n−1]| within ±5 ms of a cue edge vs the RMS of the difference over ±50 ms.
 8. `hard_stop`: non-dialogue cues whose rendered tail is still within 30 dB of the cue's median level at a fade shorter than 1.5 s.
 
