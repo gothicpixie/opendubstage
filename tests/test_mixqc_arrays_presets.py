@@ -106,3 +106,63 @@ def test_cli_streaming_preset_and_threshold_override(tmp_path):
     thresholds.write_text(json.dumps({"lufs_range": [-26, -22]}))
     assert subprocess.run(args + ["--preset", "streaming-video", "--thresholds", str(thresholds)],
                           capture_output=True).returncode == 1
+
+
+def test_finite_float64_extreme_is_rejected_before_dsp():
+    samples = np.full(SR, 1e308, dtype=np.float64)
+    with pytest.raises(ValueError, match="magnitude"):
+        mixqc.qc_arrays(samples, SR, log=None)
+
+
+@pytest.mark.skipif(np.finfo(np.longdouble).max <= np.finfo(np.float64).max,
+                    reason="platform longdouble has no extended range")
+def test_finite_longdouble_extreme_is_rejected_before_conversion():
+    samples = np.full(SR, np.longdouble("1e400"), dtype=np.longdouble)
+    assert np.isfinite(samples).all()
+    with pytest.raises(ValueError, match="magnitude"):
+        mixqc.qc_arrays(samples, SR, log=None)
+
+
+@pytest.mark.parametrize("where", ["stem", "cue"])
+def test_finite_extreme_in_optional_audio_is_rejected(where):
+    samples = np.full(SR, 1e308, dtype=np.float64)
+    kwargs = ({"stems": {"dialogue": samples}} if where == "stem" else
+              {"cues": {"cues": [{"role": "dialogue", "start": 0, "end": 1, "file": samples}]}})
+    with pytest.raises(ValueError, match="magnitude"):
+        mixqc.qc_arrays(tone(), SR, log=None, **kwargs)
+
+
+def test_float64_wav_extreme_rejected_like_array(tmp_path):
+    p = tmp_path / "extreme.wav"
+    sf.write(p, np.full(SR, 1e308, dtype=np.float64), SR, subtype="DOUBLE")
+    with pytest.raises(ValueError, match="magnitude"):
+        mixqc.qc(p, log=None)
+
+
+@pytest.mark.parametrize("kind", ["array", "path"])
+def test_default_analysis_bands_have_actionable_sample_rate_error(tmp_path, kind):
+    sr = 8000
+    x = tone(sr=sr)
+    p = tmp_path / "mix.wav"
+    if kind == "path":
+        sf.write(p, x, sr, subtype="FLOAT")
+    with pytest.raises(ValueError, match=r"sample rate 8000 Hz.*4000 Hz"):
+        if kind == "array":
+            mixqc.qc_arrays(x, sr, log=None)
+        else:
+            mixqc.qc(p, log=None)
+
+
+def test_lower_sample_rate_with_explicit_valid_bands():
+    sr = 8000
+    th = mixqc.Thresholds(mask_band=(500, 3000), tonal_band=(500, 3000))
+    met, _ = mixqc.qc_arrays(tone(sr=sr), sr, thresholds=th, log=None)
+    assert met["duration_s"] == 4
+
+
+def test_overrange_audio_is_measured_not_normalized_and_strict_json():
+    x = tone(level=2.0)
+    met, probs = mixqc.qc_arrays(x, SR, log=None)
+    assert met["true_peak_dbtp"] == pytest.approx(6.02, abs=0.3)
+    assert any("true peak" in p for p in probs)
+    json.dumps({"metrics": met, "problems": probs}, allow_nan=False)

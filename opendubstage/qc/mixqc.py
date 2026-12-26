@@ -50,6 +50,7 @@ Requires numpy, scipy, soundfile.
 from __future__ import annotations
 
 import argparse, dataclasses, json, math, sys, time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +59,7 @@ from scipy.signal import butter, resample_poly, sosfilt, sosfilt_zi
 
 FR = 100          # analysis frames per second for peaks / speech activity (10 ms)
 HOP = 10          # loudness hop in FR frames (100 ms): BS.1770 gating blocks of 400 ms with 75 % overlap
+MAX_ABS_SAMPLE = 1e12  # +240 dBFS: huge overrange is retained, but leave headroom for float32 energy calculations
 
 
 @dataclasses.dataclass
@@ -215,6 +217,14 @@ def runs(mask):
 
 
 # --- shared audio reader --------------------------------------------------------------------
+def _validate_samples(x):
+    if not np.isfinite(x).all():
+        raise ValueError("audio samples must be finite")
+    if x.size and (x.min() < -MAX_ABS_SAMPLE or x.max() > MAX_ABS_SAMPLE):
+        raise ValueError(f"audio sample magnitude exceeds supported limit {MAX_ABS_SAMPLE:g}; "
+                         "provide normalized floating-point PCM")
+
+
 @dataclasses.dataclass(frozen=True)
 class _ArrayAudio:
     samples: np.ndarray
@@ -226,8 +236,7 @@ class _ArrayAudio:
             raise ValueError("audio arrays must contain floating-point normalized samples")
         if x.ndim not in (1, 2) or not len(x) or (x.ndim == 2 and x.shape[1] not in (1, 2)):
             raise ValueError("audio arrays must be nonempty (frames,) or (frames, 1 or 2)")
-        if not np.isfinite(x).all():
-            raise ValueError("audio arrays must contain finite samples")
+        _validate_samples(x)
 
     @property
     def frames(self):
@@ -280,9 +289,17 @@ def _audio_info(source):
     return source if isinstance(source, _ArrayAudio) else sf.info(str(source))
 
 
+def _read_frames(f, frames=-1, dtype="float64"):
+    # Validate in float64 before narrowing to float32 (arrays were checked in
+    # their original dtype before any conversion). This also covers file input.
+    x = f.read(frames, dtype="float64", always_2d=True)
+    _validate_samples(x)
+    return x.astype(dtype, copy=False)
+
+
 def _read_audio(source, dtype):
     with _open_audio(source) as f:
-        return f.read(dtype=dtype, always_2d=True), f.samplerate
+        return _read_frames(f, dtype=dtype), f.samplerate
 
 
 # --- cue sheet ----------------------------------------------------------------------------------------------------
@@ -313,7 +330,16 @@ def load_sheet(cues, stems=None):
 
 # --- the pass over the mix ----------------------------------------------------------------------------------------
 def analyse(mix, sheet, th, block_s=60.0, log=None):
+    with ExitStack() as readers:
+        return _analyse(mix, sheet, th, block_s, log, readers)
+
+
+def _analyse(mix, sheet, th, block_s, log, readers):
     info = _audio_info(mix); sr, nch, n = info.samplerate, info.channels, info.frames
+    highest = max(1681.974450955533, th.mask_band[1], th.tonal_band[1])
+    if sr / 2 <= highest:
+        raise ValueError(f"sample rate {sr} Hz must exceed twice the highest analysis frequency "
+                         f"{highest:g} Hz; use a higher sample rate or lower valid analysis bands")
     h10 = sr // FR; B = int(block_s) * FR * h10
     kw = kweight_sos(sr)
     band = butter(4, list(th.mask_band), btype="bandpass", fs=sr, output="sos")
@@ -324,7 +350,7 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
     placed = []                                 # (stem key, SoundFile, c0 sample on programme, file offset, frames, env)
     for c in cues:
         if not c.get("file"): continue
-        f = _open_audio(c["file"])
+        f = readers.enter_context(_open_audio(c["file"]))
         if f.samplerate != sr: raise ValueError(f"{c['file']}: {f.samplerate} Hz, mix is {sr} Hz")
         key = f"dlg:{c.get('class', 'dialogue')}" if c.get("role") == "dialogue" else "bg"
         off = int(round(c.get("file_offset", 0.0) * sr))
@@ -336,7 +362,7 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
     tp = 0.0; t0 = time.time()
     with _open_audio(mix) as fm:
         for b0 in range(0, n, B):
-            x = fm.read(min(B, n - b0), dtype="float64", always_2d=True)
+            x = _read_frames(fm, min(B, n - b0))
             if not len(x): break
             k, zk = sosfilt(kw, x, axis=0, zi=zk)
             P10.append(frame_mean((k ** 2).sum(1), h10))
@@ -352,7 +378,7 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
                     c1 = c0 + frames
                     if c1 <= b0 or c0 >= b1: continue
                     o0, o1 = max(b0, c0), min(b1, c1)
-                    f.seek(off + o0 - c0); y = f.read(o1 - o0, dtype="float64", always_2d=True).mean(1)
+                    f.seek(off + o0 - c0); y = _read_frames(f, o1 - o0).mean(1)
                     if env is not None:
                         rate, v = env; t = np.arange(o0, o0 + len(y)) / sr * rate
                         y = y * np.interp(t, np.arange(len(v)), v)
@@ -362,11 +388,15 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
                     yt, zt[kk] = sosfilt(tband, acc[kk], zi=zt[kk]); stemT[kk].append(frame_mean(yt ** 2, h10))
                     stemF[kk].append(frame_mean(acc[kk] ** 2, h10))
             if (b0 // B) % 20 == 19 and log: log(f"  qc: {(b0 + len(x)) / sr / 60:.0f} min analysed ({time.time() - t0:.0f} s)")
-    for p in placed: p[1].close()
     cat = lambda L: np.concatenate(L) if L else np.zeros(0)
-    return dict(sr=sr, nch=nch, n=n, dur=n / sr, p10=cat(P10), pk=cat(PK), tp=tp,
-                band={k: cat(v) for k, v in stemP.items()}, tband={k: cat(v) for k, v in stemT.items()},
-                full={k: cat(v) for k, v in stemF.items()})
+    result = dict(sr=sr, nch=nch, n=n, dur=n / sr, p10=cat(P10), pk=cat(PK), tp=tp,
+                  band={k: cat(v) for k, v in stemP.items()}, tband={k: cat(v) for k, v in stemT.items()},
+                  full={k: cat(v) for k, v in stemF.items()})
+    powers = [result["p10"], result["pk"], result["tp"],
+              *result["band"].values(), *result["tband"].values(), *result["full"].values()]
+    if not all(np.isfinite(v).all() for v in powers):
+        raise ValueError("QC produced nonfinite analysis values; check samples, cue envelopes and thresholds")
+    return result
 
 
 def speech_mask(sheet, nf, sr_unused=None):
@@ -391,8 +421,10 @@ def qc_arrays(mix, sr, cues=None, stems=None, thresholds=None,
     """QC in-memory normalized float mono/stereo samples (frames-first).
 
     All arrays (mix, stems and cue-sheet "file" values) share the given sample
-    rate in Hz. Paths remain supported for stems and cue renders and must
-    match the mix sample rate. Samples are not altered or written to disk.
+    rate in Hz (default bands require above 8000 Hz). Paths remain supported
+    for stems and cue renders and must match the mix sample rate. Finite
+    magnitudes up to 1e12 are supported; overrange samples are not normalized.
+    Samples are not altered or written to disk.
     """
     if isinstance(sr, (bool, np.bool_)) or not isinstance(sr, (int, np.integer)) or sr <= 0:
         raise ValueError("sample rate must be a positive integer in Hz")
@@ -546,7 +578,7 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
         if c.get("file"):              # had the material already ended before its fade began?
             with _open_audio(c["file"]) as f:
                 fsr = f.samplerate; off = int(round(c.get("file_offset", 0.0) * fsr))
-                f.seek(off); y = f.read(int(round((c["end"] - c["start"]) * fsr)), dtype="float32", always_2d=True).mean(1)
+                f.seek(off); y = _read_frames(f, int(round((c["end"] - c["start"]) * fsr)), dtype="float32").mean(1)
             e = len(y) - int(fo * fsr); pre = y[max(0, e - fsr // 10):e]
             if len(y) > fsr and len(pre):
                 body = math.sqrt(float(np.median(frame_mean(y.astype(np.float64) ** 2, fsr // 10))) + 1e-20)
@@ -566,7 +598,7 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
         for t in edges:
             if t - last < 0.01: continue
             last = t; c0 = int(round(t * sr)) - rw - hw - 1; fm.seek(max(0, c0))
-            x = fm.read(2 * (rw + hw) + 2, dtype="float64", always_2d=True)
+            x = _read_frames(fm, 2 * (rw + hw) + 2)
             dd = np.abs(np.diff(x, axis=0)).max(1); mid = len(dd) // 2
             cen = dd[mid - hw:mid + hw + 1]; ref = np.concatenate([dd[:mid - hw], dd[mid + hw + 1:]])
             if not len(cen) or not len(ref): continue
@@ -583,6 +615,10 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
     met["blocking_failures"] = sum(met["counts"][k] for k in th.blocking if k in met["counts"])
     met["events"] = ev; met["runtime_s"] = round(time.time() - T0, 1)
     probs = [f"[{e['check']}] {hms(e['t'])} {e['msg']}" for e in ev]
+    try:
+        json.dumps(met, allow_nan=False, default=float)
+    except ValueError as e:
+        raise ValueError("QC produced nonfinite report metrics; check audio, cue envelopes and thresholds") from e
     return met, probs
 
 
@@ -612,7 +648,7 @@ def main(argv=None):
     th = Thresholds.from_dict(json.loads(Path(a.thresholds).read_text()) if a.thresholds else None,
                               preset=a.preset)
     met, probs = qc(a.mix, a.cues, dict(s.split("=", 1) for s in a.stem), th)
-    if a.json: Path(a.json).write_text(json.dumps({"metrics": met, "problems": probs}, indent=1, default=float))
+    if a.json: Path(a.json).write_text(json.dumps({"metrics": met, "problems": probs}, indent=1, default=float, allow_nan=False))
     if a.md: Path(a.md).write_text(summary_md(met, probs))
     print(summary_md(met, probs) if not a.md else f"{len(probs)} problems; report {a.md}")
     return 1 if met["blocking_failures"] else 0

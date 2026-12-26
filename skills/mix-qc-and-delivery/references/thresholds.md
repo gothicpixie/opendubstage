@@ -65,7 +65,12 @@ An optional `--thresholds T.json` overrides only the fields provided in the sele
 For in-process QC, use `from opendubstage.qc import qc_arrays, Thresholds` and call
 `qc_arrays(mix, sample_rate, stems={"dialogue": dx, "background": bg}, thresholds=Thresholds.preset("streaming-video"))`.
 Use finite floating-point normalized PCM, mono `(frames,)` or frames-first `(frames, 1 or 2)`;
-values outside ±1 are retained for clipping checks, not silently normalized. All array stems
+values outside ±1 (up to a conservative supported magnitude of 1e12, +240 dBFS) are
+retained for clipping checks, not silently normalized. Larger or nonfinite samples are rejected
+for both file and array input before DSP; nonfinite analysis/report metrics also fail rather
+than being delivered as valid JSON. The default 1–4 kHz analysis bands require a sample rate
+strictly above 8 kHz; a lower sample rate needs explicit narrower bands and must still support
+K-weighting. All array stems
 and array-valued cue `file` entries use the supplied integer sample rate in Hz; file stems
 and cue renders may also be used at the same rate. No temporary WAVs are needed.
 
