@@ -89,15 +89,38 @@ class Settings:
 
 
 # ---------------------------------------------------------------------------------------------------------------- probe
+def _positive_duration(value) -> Optional[float]:
+    """Only a positive finite JSON number can represent a known source duration."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        duration = float(value)
+    except OverflowError:
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
 class ProbeCache:
-    """src -> duration in seconds (None if unknown), via ffprobe, memoised; optionally persisted as JSON."""
+    """src -> positive finite duration, or None if unknown, via ffprobe.
+
+    Memoised in memory and optionally persisted as JSON. Malformed cache
+    roots/entries are ignored (and reprobed on demand); explicit null is a
+    cached unknown, not an invalid value.
+    """
 
     def __init__(self, path: Optional[str | Path] = None, ffprobe: str = "ffprobe"):
         self.path, self.ffprobe = (Path(path) if path else None), ffprobe
         self.d: dict = {}
         if self.path and self.path.exists():
-            try: self.d = json.loads(self.path.read_text())
-            except ValueError: self.d = {}
+            try:
+                cached = json.loads(self.path.read_text())
+            except ValueError:
+                cached = None
+            if isinstance(cached, dict):
+                for src, value in cached.items():
+                    duration = _positive_duration(value)
+                    if value is None or duration is not None:
+                        self.d[src] = duration
 
     def __call__(self, src: str) -> Optional[float]:
         if src not in self.d:
@@ -105,12 +128,14 @@ class ProbeCache:
             try:
                 p = subprocess.run([self.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", src],
                                    capture_output=True, text=True, timeout=60)
-                v = float(p.stdout.strip().splitlines()[0])
+                if p.returncode == 0:
+                    v = _positive_duration(float(p.stdout.strip().splitlines()[0]))
             except (ValueError, IndexError, OSError, subprocess.SubprocessError):
                 v = None
             self.d[src] = v
             if self.path:
-                self.path.parent.mkdir(parents=True, exist_ok=True); self.path.write_text(json.dumps(self.d, indent=0))
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text(json.dumps(self.d, indent=0, allow_nan=False))
         return self.d[src]
 
 
