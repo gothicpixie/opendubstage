@@ -336,10 +336,65 @@ def _rate_limit(seq: Sequence, r: Rules, at: float, end: float) -> int:
 
 # ---------------------------------------------------------------- independent checker
 
+def _finite_number(value: object) -> bool:
+    """JSON/Python real numbers representable as finite floats (not booleans)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _numeric_violations(sheet: CueSheet, seq: Sequence) -> list[str]:
+    """Validate numeric metadata before comparisons: NaN makes them falsely pass."""
+    errs: list[str] = []
+
+    def number(owner: str, field: str, value: object, minimum: float | None = None,
+               *, positive: bool = False) -> bool:
+        if not _finite_number(value):
+            errs.append(f"{owner}: {field} must be a finite number")
+            return False
+        if (minimum is not None and value < minimum) or (positive and value <= 0):
+            errs.append(f"{owner}: {field} must be {'positive' if positive else 'nonnegative'}")
+            return False
+        return True
+
+    def span(owner: str, start_name: str, start: float, dur: float) -> None:
+        start_ok = number(owner, start_name, start, 0)
+        dur_ok = number(owner, "dur", dur, positive=True)
+        if start_ok and dur_ok:
+            end = float(start) + float(dur)
+            if not math.isfinite(end) or end <= float(start):
+                errs.append(f"{owner}: end must be finite and after {start_name}")
+
+    number("sheet", "dialogue_lufs", sheet.dialogue_lufs)
+    number("sheet", "duration", sheet.duration, 0)
+    number("sequence", "dialogue_lufs", seq.dialogue_lufs)
+    for still in seq.stills:
+        span(f"still {still.id}", "start", still.start, still.dur)
+    for field in ("narration", "music", "live", "silences"):
+        for i, interval in enumerate(getattr(seq, field)):
+            owner = f"sequence {field}[{i}]"
+            start_ok = number(owner, "start", interval.start)
+            end_ok = number(owner, "end", interval.end)
+            if start_ok and end_ok and interval.end < interval.start:
+                errs.append(f"{owner}: end must not precede start")
+    for cue in sheet.cues:
+        owner = f"cue {cue.id}"
+        span(owner, "at", cue.at, cue.dur)
+        number(owner, "target_lufs", cue.target_lufs)
+        number(owner, "fade_in", cue.fade_in, 0)
+        number(owner, "fade_out", cue.fade_out, 0)
+    return errs
+
+
 def check(sheet: CueSheet, seq: Sequence, rules: Rules | None = None) -> list[str]:
     """Re-verify the documentary invariants on any cue sheet. Returns violations (empty = pass)."""
     r = rules or Rules()
-    errs: list[str] = []
+    errs = _numeric_violations(sheet, seq)
+    if errs:
+        return errs  # malformed input cannot be checked reliably
     blocks = blocked_for_spots(seq, r)
     tblocks = blocked_for_spots(seq, r, Layer.TEXTURE)
     stills = {s.id: s for s in seq.stills}

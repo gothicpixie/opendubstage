@@ -2,6 +2,8 @@
 
 Every number below is a default in `opendubstage.foley.rules.Rules` or `opendubstage.foley.levels`. The planner (`plan`) enforces them and an independent checker (`check`) re-verifies them on any cue sheet. Property-based tests in `tests/foley/test_properties.py` assert that the planner's output always passes the checker.
 
+Before evaluating placement and loudness comparisons, `check()` rejects malformed numeric metadata. Cue start times and fades must be nonnegative, cue durations positive, and cue end times finite and representably later than start. Still spans, protected intervals, sheet duration and dialogue/cue loudness references must also have finite numerical values; booleans are not numbers for this purpose. A failed preflight returns field-specific violations (not an `ok` result), rather than continuing with unreliable comparisons. This is a metadata check, not a measurement of the rendered audio or a complete schema validator.
+
 These are rules of thumb drawn from how acclaimed documentaries treat sound under photographs and silent archive. They are not laws of nature: change them in `Rules(...)`, and the checker follows.
 
 ## Layers and levels (relative to dialogue)
