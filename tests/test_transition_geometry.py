@@ -114,3 +114,53 @@ def test_impossible_float_source_endpoint_is_refused(changes, diagnostic):
 def test_checker_rejects_inpoint_at_or_after_eof_even_with_tiny_duration(ss):
     data = sheet(ss=ss, dur=0.001)
     assert any("source" in e and "in-point" in e for e in check_transitions(data, CH, src_dur={SRC: 10}))
+
+
+@pytest.mark.parametrize(("change", "total", "diagnostic"), [
+    ({"at": 2 ** 53 + 1, "dur": 2}, 2 ** 53 + 2, "at"),
+    ({"at": 2 ** 53, "dur": 5}, 2 ** 53 + 4, "programme"),
+    ({"ss": 2 ** 53 + 1}, 10, "ss"),
+    ({"pre": 2 ** 53 + 1}, 10, "pre"),
+    ({"at": 1, "dur": 2}, 2 ** 53 + 1, "total"),
+])
+def test_lossy_integer_or_rounded_sum_cannot_hide_raw_bounds(change, total, diagnostic):
+    data = sheet(**change)
+    data["total"] = total
+    assert any(diagnostic in error for error in check_transitions(data, CH, src_dur={SRC: 100}))
+    with pytest.raises(ValueError, match=diagnostic):
+        transitions(data, CH, src_dur={SRC: 100})
+
+
+def test_exact_large_integer_endpoint_remains_valid():
+    data = sheet(at=2 ** 53, dur=4)
+    data["total"] = 2 ** 53 + 4
+    known = {SRC: 100}
+    assert check_transitions(data, CH, src_dur=known) == []
+    assert transitions(data, CH, src_dur=known) == data
+
+
+def test_exact_source_endpoint_comparison_cannot_hide_overrun():
+    data = sheet(ss=2 ** 53, dur=5)
+    known = {SRC: 2 ** 53 + 4}
+    assert any("runs past its source" in e for e in check_transitions(data, CH, src_dur=known))
+    result = transitions(data, CH, src_dur=known)
+    assert result["amb"][0]["dur"] == 3.95
+    assert check_transitions(result, CH, src_dur=known) == []
+
+
+@pytest.mark.parametrize(("at", "dur", "total"), [
+    (2 ** 53 + 1, 2, 2 ** 53 + 2),
+    (2 ** 53, 5, 2 ** 53 + 4),
+])
+def test_cli_does_not_write_rounded_out_of_bounds_geometry(tmp_path, capsys, at, dur, total):
+    cues, chapters, out, cache = [tmp_path / n for n in ("cues.json", "chapters.json", "out.json", "cache.json")]
+    data = sheet(at=at, dur=dur)
+    data["total"] = total
+    cues.write_text(json.dumps(data))
+    chapters.write_text(json.dumps(CH))
+    cache.write_text(json.dumps({SRC: 100}))
+    before = [p.read_bytes() for p in (cues, chapters, cache)]
+    assert main(["transitions", str(cues), str(chapters), str(out), "--probe-cache", str(cache)]) == 1
+    assert "geometry" in capsys.readouterr().err
+    assert not out.exists()
+    assert [p.read_bytes() for p in (cues, chapters, cache)] == before
