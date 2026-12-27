@@ -149,10 +149,46 @@ class Thresholds:
     @classmethod
     def from_dict(cls, d, preset="public-radio"):
         t = cls.preset(preset)
+        names = {field.name for field in dataclasses.fields(cls)}
         for k, v in (d or {}).items():
-            if not hasattr(t, k): raise KeyError(f"unknown threshold {k!r}")
-            setattr(t, k, tuple(v) if isinstance(getattr(t, k), tuple) and v is not None else v)
-        return t
+            if k not in names: raise KeyError(f"unknown threshold {k!r}")
+            setattr(t, k, tuple(v) if isinstance(getattr(t, k), tuple) and isinstance(v, (tuple, list)) else v)
+        return _validate_thresholds(t)
+
+
+def _validate_thresholds(th):
+    """Validate finite limits before comparisons or DSP can silently skip a gate."""
+    def finite(name, value):
+        try:
+            valid = (isinstance(value, (int, float, np.integer, np.floating)) and
+                     not isinstance(value, (bool, np.bool_)) and math.isfinite(value))
+        except (OverflowError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError(f"threshold {name} must be a finite number")
+
+    for field in dataclasses.fields(Thresholds):
+        name = field.name
+        value = getattr(th, name)
+        if name in {"lufs_range", "expected_lufs"} and value is None:
+            continue  # documented optional checks
+        if name == "blocking":
+            if not isinstance(value, (tuple, list)) or not all(isinstance(k, str) for k in value):
+                raise ValueError("threshold blocking must be a list of check names")
+        elif name == "lra_segment_max":
+            if not isinstance(value, dict):
+                raise ValueError("threshold lra_segment_max must be a dictionary")
+            for key, limit in value.items():
+                if limit is not None:  # explicit per-segment skip
+                    finite(f"{name}.{key}", limit)
+        elif name in {"lra_programme", "mask_band", "tonal_band", "lufs_range"}:
+            if not isinstance(value, (tuple, list)) or len(value) != 2:
+                raise ValueError(f"threshold {name} must have two finite numbers")
+            for limit in value:
+                finite(name, limit)
+        else:
+            finite(name, value)
+    return th
 
 
 def hms(t):
@@ -237,8 +273,14 @@ class _ArrayAudio:
 
     def __post_init__(self):
         x = self.samples
+        if np.ma.isMaskedArray(x):
+            raise ValueError("masked audio arrays are unsupported; supply explicit finite PCM samples")
         if not isinstance(x, np.ndarray) or x.dtype.kind != "f":
             raise ValueError("audio arrays must contain floating-point normalized samples")
+        # Normalize ndarray subclasses to a plain view before validation/read.
+        # DSP and validation must see the same sample values, not subclass reductions.
+        x = np.asarray(x)
+        object.__setattr__(self, "samples", x)
         if x.ndim not in (1, 2) or not len(x) or (x.ndim == 2 and x.shape[1] not in (1, 2)):
             raise ValueError("audio arrays must be nonempty (frames,) or (frames, 1 or 2)")
         _validate_samples(x)
@@ -449,7 +491,8 @@ def qc_arrays(mix, sr, cues=None, stems=None, thresholds=None,
 
 # --- the checks ---------------------------------------------------------------------------------------------------
 def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush=True), block_s=60.0):
-    th = thresholds if isinstance(thresholds, Thresholds) else Thresholds.from_dict(thresholds)
+    th = (_validate_thresholds(thresholds) if isinstance(thresholds, Thresholds)
+          else Thresholds.from_dict(thresholds))
     sheet = load_sheet(cues, stems)
     T0 = time.time(); A = analyse(mix, sheet, th, block_s, log)
     dur = float(sheet.get("duration") or A["dur"])

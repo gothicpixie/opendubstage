@@ -243,3 +243,80 @@ def test_nonfinite_processing_is_still_rejected():
     with np.errstate(over="ignore", invalid="ignore"):
         with pytest.raises(ValueError, match="nonfinite analysis"):
             mixqc.qc_arrays(signal, SR, cues=sheet, log=None)
+
+
+@pytest.mark.parametrize("kind", ["mix", "stem", "cue"])
+def test_masked_arrays_cannot_hide_out_of_range_samples(kind):
+    source = _speech_like_noise()
+    hidden = source.astype(np.float64)
+    hidden[10] = 1e13
+    mask = np.zeros(len(hidden), dtype=bool)
+    mask[10] = True
+    masked = np.ma.array(hidden, mask=mask)
+    with pytest.raises(ValueError, match="masked"):
+        if kind == "mix":
+            mixqc.qc_arrays(masked, SR, log=None)
+        elif kind == "stem":
+            mixqc.qc_arrays(source, SR, stems={"dialogue": masked}, log=None)
+        else:
+            mixqc.qc_arrays(source, SR, cues={"cues": [{"role": "dialogue", "start": 0, "end": 6,
+                                                         "file": masked}]}, log=None)
+
+
+@pytest.mark.parametrize("as_object", [False, True])
+@pytest.mark.parametrize("field,value", [
+    ("true_peak_max", float("nan")), ("true_peak_max", float("inf")),
+    ("true_peak_max", -float("inf")), ("mask_ratio_db", float("nan")),
+    ("lufs_range", (float("nan"), -14.0)), ("mask_band", (1000.0, float("inf"))),
+    ("lra_segment_max", {"*": float("inf")}), ("expected_lufs", float("nan")),
+])
+def test_nonfinite_thresholds_rejected_before_dsp(field, value, as_object, monkeypatch):
+    th = {"lufs_range": None, field: value}
+    if as_object:
+        th = mixqc.Thresholds(**th)
+    source = np.random.default_rng(12).uniform(-2, 2, SR * 4)
+    monkeypatch.setattr(mixqc, "analyse", lambda *a, **k: pytest.fail("invalid limits reached DSP"))
+    with pytest.raises(ValueError, match=field):
+        mixqc.qc_arrays(source, SR, thresholds=th, log=None)
+
+
+def test_threshold_json_rejects_nonfinite_override_before_audio_read(tmp_path, monkeypatch):
+    path = tmp_path / "thresholds.json"
+    path.write_text('{"lufs_range": null, "true_peak_max": NaN}')
+    monkeypatch.setattr(mixqc, "qc", lambda *a, **k: pytest.fail("invalid limits reached QC"))
+    with pytest.raises(ValueError, match="true_peak_max"):
+        mixqc.main(["fixture-not-loaded.wav", "--preset", "streaming-video", "--thresholds", str(path)])
+
+
+def test_explicit_disabled_checks_remain_supported():
+    source = np.random.default_rng(12).uniform(-2, 2, SR * 4)
+    th = mixqc.Thresholds(lufs_range=None, expected_lufs=None, lra_segment_max={"*": None}, blocking=())
+    met, probs = mixqc.qc_arrays(source, SR, thresholds=th, log=None)
+    assert met["blocking_failures"] == 0
+    assert met["blocking_checks"] == []
+    assert any("true peak" in p for p in probs)
+
+
+def test_plain_ndarray_view_prevents_subclass_reduction_bypass():
+    class MisleadingArray(np.ndarray):
+        def min(self, *a, **k):
+            return 0.0
+        def max(self, *a, **k):
+            return 0.0
+    x = _speech_like_noise().astype(np.float64)
+    x[10] = 1e13
+    with pytest.raises(ValueError, match="magnitude"):
+        mixqc.qc_arrays(x.view(MisleadingArray), SR, log=None)
+    ordinary = _speech_like_noise()
+    before = ordinary.copy()
+    expected, _ = mixqc.qc_arrays(ordinary, SR, log=None)
+    actual, _ = mixqc.qc_arrays(ordinary.view(MisleadingArray), SR, log=None)
+    expected.pop("runtime_s"); actual.pop("runtime_s")
+    assert actual == expected
+    np.testing.assert_array_equal(ordinary, before)
+
+
+@pytest.mark.parametrize("bad", [True, "-1", None, 10**400])
+def test_true_peak_requires_finite_numeric_limit(bad):
+    with pytest.raises(ValueError, match="true_peak_max"):
+        mixqc.Thresholds.from_dict({"true_peak_max": bad})
