@@ -15,7 +15,7 @@ Documentary practice, applied mechanically to a cue sheet before it is mixed:
 5. Constraints: dialogue cues are never touched (so two dialogue cues never come to overlap); `total` is unchanged;
    no cue is extended past its source's length, and none is extended outside [0, total].
 
-The pass never moves a cue's sync point (`at` of live sound and of "up" music): live sound is extended with
+Invalid raw non-dialogue cue geometry (nonfinite or negative times, nonpositive core duration, or a requested span\noutside the programme) is a checker violation and a transform error. A source overrun within the programme can\nbe trimmed as before, but if trimming leaves no positive core duration the pass fails without emitting a cue sheet.\nThe CLI returns 1 for geometry errors without writing its output. This checks metadata, not actual rendered audio.\n\nThe pass never moves a cue's sync point (`at` of live sound and of "up" music): live sound is extended with
 `pre`/`post` (extra source audio before/after, as the renderer supports), and music/ambience are extended by moving
 `ss`/`at` together, which keeps every source sample at the same film time.
 
@@ -230,11 +230,59 @@ def _all(cues):
     return [(k, c) for k in STEMS for c in cues.get(k, [])]
 
 
+def _nonnegative_time(value) -> Optional[float]:
+    """A finite, nonnegative JSON time; bool and coercible strings are not times."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def _geometry_problems(cues: dict) -> list[str]:
+    """Raw non-dialogue geometry, before source clipping can conceal invalid spans."""
+    total = _nonnegative_time(cues.get("total"))
+    if total is None:
+        return ["total must be a finite nonnegative programme duration"]
+    problems = []
+    for stem, cue in _all(cues):
+        name = f"{stem} {cue.get('src', '<missing>')}"
+        times = {key: _nonnegative_time(cue.get(key, default))
+                 for key, default in (("at", None), ("dur", None), ("ss", 0),
+                                      ("pre", 0), ("post", 0))}
+        invalid = [key for key, value in times.items()
+                   if value is None or (key == "dur" and value == 0)]
+        if invalid:
+            problems.extend(f"{name}: invalid {key} (expected finite {'positive' if key == 'dur' else 'nonnegative'} time)"
+                            for key in invalid)
+            continue
+        at, dur, ss, pre, post = (times[key] for key in ("at", "dur", "ss", "pre", "post"))
+        start = at - min(pre, ss)
+        end = at + dur + post
+        source_end = ss + dur + post
+        if not math.isfinite(source_end) or ss + dur <= ss:
+            problems.append(f"{name}: source end must be finite and after the in-point")
+        if not math.isfinite(end) or at + dur <= at:
+            problems.append(f"{name}: programme end must be finite and after at")
+        elif start < -1e-6 or end > total + 1e-6:
+            problems.append(f"{name}: requested audible span lies outside programme [0, total]")
+    return problems
+
+
+def _require_geometry(cues: dict) -> None:
+    problems = _geometry_problems(cues)
+    if problems:
+        raise ValueError("invalid transition geometry: " + "; ".join(problems))
+
+
 # --------------------------------------------------------------------------------------------------------------- pass
 def transitions(cues: dict, chapters: list, settings: Settings | None = None, src_dur=None, log: list | None = None) -> dict:
     """Return a new cue sheet with documentary transitions at every chapter boundary (see module docstring)."""
     S = settings or Settings()
     sd = _src_dur_fn(src_dur)
+    _require_geometry(cues)
     out = copy.deepcopy(cues)
     total = float(out["total"])
     B = boundaries(chapters)
@@ -252,7 +300,10 @@ def transitions(cues: dict, chapters: list, settings: Settings | None = None, sr
             over = c.get("ss", 0.0) + c["dur"] + c.get("post", 0.0) - (sd(c["src"]) - S.src_margin)
             dp = min(c.get("post", 0.0), over)
             if dp: c["post"] = round(c["post"] - dp, 3)
-            c["dur"] = round(c["dur"] - (over - dp), 3)
+            remaining = round(c["dur"] - (over - dp), 3)
+            if remaining <= 0:
+                raise ValueError(f"invalid transition geometry: {k} {c['src']} has no positive duration after source clamp")
+            c["dur"] = remaining
             note(k, "clamped to source", Path(c["src"]).name, f"-{over:.2f}s")
 
     # 1. music seams: one mx cue ends around where another starts
@@ -340,6 +391,7 @@ def transitions(cues: dict, chapters: list, settings: Settings | None = None, sr
             _set_fades(k, c, S, fo=min(S.min_fade, max(fo, e - s)))
             note(k, "min fade", Path(c["src"]).name, f"end {e:.2f}")
 
+    _require_geometry(out)
     assert out["total"] == cues["total"]
     assert out.get("dx") == cues.get("dx")
     return out
@@ -352,7 +404,9 @@ def check_transitions(cues: dict, chapters: list, settings: Settings | None = No
     start); plus constraint violations (overlapping dialogue, a cue past its source)."""
     S = settings or Settings()
     sd = _src_dur_fn(src_dur)
-    probs = []
+    probs = _geometry_problems(cues)
+    if probs:
+        return probs
     items = [(k, c, *span(k, c, sd)) for k, c in _all(cues)]
     for b in boundaries(chapters):
         for k, c, s, e in items:
@@ -370,7 +424,9 @@ def check_transitions(cues: dict, chapters: list, settings: Settings | None = No
             probs.append(f"dx overlap at {c['at']:.2f}")
     for k, c, s, e in items:
         dur = sd(c["src"])
-        if dur and c.get("ss", 0.0) + c["dur"] + c.get("post", 0.0) > dur + 0.02:
+        if dur and c.get("ss", 0.0) >= dur:
+            probs.append(f"{k} {Path(c['src']).name} source in-point is at or beyond source end ({dur:.2f}s)")
+        elif dur and c.get("ss", 0.0) + c["dur"] + c.get("post", 0.0) > dur + 0.02:
             probs.append(f"{k} {Path(c['src']).name} runs past its source ({dur:.2f}s)")
     return probs
 
@@ -403,9 +459,13 @@ def main(argv=None) -> int:
     ch = json.loads(Path(a.chapters).read_text()); ch = ch["chapters"] if isinstance(ch, dict) else ch
     pc = ProbeCache(a.probe_cache)
     lg: list = []
-    before = check_transitions(cues, ch, src_dur=pc)
-    new = transitions(cues, ch, src_dur=pc, log=lg)
-    after = check_transitions(new, ch, src_dur=pc)
+    try:
+        before = check_transitions(cues, ch, src_dur=pc)
+        new = transitions(cues, ch, src_dur=pc, log=lg)
+        after = check_transitions(new, ch, src_dur=pc)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     Path(a.out).write_text(json.dumps(new, indent=1))
     print("\n".join(lg))
     print(f"check_transitions: {len(before)} before, {len(after)} after; "
