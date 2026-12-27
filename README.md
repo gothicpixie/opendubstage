@@ -153,6 +153,8 @@ opendubstage ltasmatch reference_voice.wav other_voice.wav --gmax 6 --protect-be
 opendubstage carve music.wav dialogue.wav music_carved.wav --cut-db -6
 opendubstage transitions cues.json chapters.json cues_out.json --probe-cache durations.json
 opendubstage qc mix.wav --cues cues.json --md qc.md --json qc.json
+# Optional short-form/streaming programme QC target (-16 ±2 LUFS, -1 dBTP):
+opendubstage qc mix.wav --preset streaming-video --json streaming-qc.json
 opendubstage foley plan examples/foley/public_domain/sequence.json -o cues.json
 ```
 

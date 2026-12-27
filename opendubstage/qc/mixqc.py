@@ -42,13 +42,15 @@ Checks (thresholds and their sources are on `Thresholds`)
 
 API: ``qc(mix, cues=None, stems=None, thresholds=None) -> (metrics, problems)``; each problem is a string
 ``"[check] H:MM:SS message"``; ``metrics["events"]`` holds the same findings as structured records.
-CLI: ``opendubstage qc MIX [--cues SHEET.json] [--stem dialogue=PATH --stem background=PATH] [--thresholds T.json]
+In-process: ``qc_arrays(mix, sr, cues=None, stems=None, thresholds=None)`` accepts frames-first float arrays.
+CLI: ``opendubstage qc MIX [--cues SHEET.json] [--stem dialogue=PATH --stem background=PATH] [--preset public-radio|streaming-video] [--thresholds T.json]
 [--json OUT.json] [--md OUT.md]``; exits 1 when a blocking check fails.
 Requires numpy, scipy, soundfile.
 """
 from __future__ import annotations
 
 import argparse, dataclasses, json, math, sys, time
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +59,7 @@ from scipy.signal import butter, resample_poly, sosfilt, sosfilt_zi
 
 FR = 100          # analysis frames per second for peaks / speech activity (10 ms)
 HOP = 10          # loudness hop in FR frames (100 ms): BS.1770 gating blocks of 400 ms with 75 % overlap
+MAX_ABS_SAMPLE = 1e12  # +240 dBFS: huge overrange is retained, but leave headroom for float32 energy calculations
 
 
 @dataclasses.dataclass
@@ -131,12 +134,61 @@ class Thresholds:
     blocking: tuple = ("loudness", "dead_air", "click", "masking")
 
     @classmethod
-    def from_dict(cls, d):
-        t = cls()
+    def preset(cls, name):
+        """Programme-integrated delivery targets, not platform certification.
+
+        Streaming uses the upper end of AES TD1004 (-16 LUFS, <= -1 dBTP);
+        the +/-2 LU tolerance is an OpenDubStage engineering choice.
+        """
+        if name == "public-radio":
+            return cls()
+        if name == "streaming-video":
+            return cls(lufs_range=(-18.0, -14.0), true_peak_max=-1.0)
+        raise ValueError(f"unknown preset {name!r}")
+
+    @classmethod
+    def from_dict(cls, d, preset="public-radio"):
+        t = cls.preset(preset)
+        names = {field.name for field in dataclasses.fields(cls)}
         for k, v in (d or {}).items():
-            if not hasattr(t, k): raise KeyError(f"unknown threshold {k!r}")
-            setattr(t, k, tuple(v) if isinstance(getattr(t, k), tuple) and v is not None else v)
-        return t
+            if k not in names: raise KeyError(f"unknown threshold {k!r}")
+            setattr(t, k, tuple(v) if isinstance(getattr(t, k), tuple) and isinstance(v, (tuple, list)) else v)
+        return _validate_thresholds(t)
+
+
+def _validate_thresholds(th):
+    """Validate finite limits before comparisons or DSP can silently skip a gate."""
+    def finite(name, value):
+        try:
+            valid = (isinstance(value, (int, float, np.integer, np.floating)) and
+                     not isinstance(value, (bool, np.bool_)) and math.isfinite(value))
+        except (OverflowError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError(f"threshold {name} must be a finite number")
+
+    for field in dataclasses.fields(Thresholds):
+        name = field.name
+        value = getattr(th, name)
+        if name in {"lufs_range", "expected_lufs"} and value is None:
+            continue  # documented optional checks
+        if name == "blocking":
+            if not isinstance(value, (tuple, list)) or not all(isinstance(k, str) for k in value):
+                raise ValueError("threshold blocking must be a list of check names")
+        elif name == "lra_segment_max":
+            if not isinstance(value, dict):
+                raise ValueError("threshold lra_segment_max must be a dictionary")
+            for key, limit in value.items():
+                if limit is not None:  # explicit per-segment skip
+                    finite(f"{name}.{key}", limit)
+        elif name in {"lra_programme", "mask_band", "tonal_band", "lufs_range"}:
+            if not isinstance(value, (tuple, list)) or len(value) != 2:
+                raise ValueError(f"threshold {name} must have two finite numbers")
+            for limit in value:
+                finite(name, limit)
+        else:
+            finite(name, value)
+    return th
 
 
 def hms(t):
@@ -190,14 +242,113 @@ def activity(mono, sr, rel_db=-20.0):
     """Speech-active 10 ms frames of a cue: RMS within rel_db of its loud parts (90th percentile)."""
     hop = sr // FR; n = len(mono) // hop
     if n == 0: return np.zeros(0, bool)
-    db = 10 * np.log10((mono[:n * hop].reshape(n, hop) ** 2).mean(1) + 1e-12)
-    return db > (np.percentile(db, 90) + rel_db)
+    power = (mono[:n * hop].astype(np.float64, copy=False).reshape(n, hop) ** 2).mean(1)
+    if not np.isfinite(power).all():
+        raise ValueError("QC produced nonfinite speech activity; check audio samples")
+    db = 10 * np.log10(power + 1e-12)
+    # The log floor must not turn digital silence into inferred speech,
+    # even when the whole render (and therefore its percentile) is zero.
+    return (power > 0) & (db > (np.percentile(db, 90) + rel_db))
 
 
 def runs(mask):
     """[(i0, i1)] index runs where mask is true."""
     m = np.concatenate([[False], np.asarray(mask, bool), [False]]).astype(np.int8)
     d = np.diff(m); return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+
+
+# --- shared audio reader --------------------------------------------------------------------
+def _validate_samples(x):
+    if not np.isfinite(x).all():
+        raise ValueError("audio samples must be finite")
+    if x.size and (x.min() < -MAX_ABS_SAMPLE or x.max() > MAX_ABS_SAMPLE):
+        raise ValueError(f"audio sample magnitude exceeds supported limit {MAX_ABS_SAMPLE:g}; "
+                         "provide normalized floating-point PCM")
+
+
+@dataclasses.dataclass(frozen=True)
+class _ArrayAudio:
+    samples: np.ndarray
+    samplerate: int
+
+    def __post_init__(self):
+        x = self.samples
+        if np.ma.isMaskedArray(x):
+            raise ValueError("masked audio arrays are unsupported; supply explicit finite PCM samples")
+        if not isinstance(x, np.ndarray):
+            raise ValueError("audio arrays must contain floating-point normalized samples")
+        # Normalize ndarray subclasses to a plain view before inspecting dtype,
+        # shape or samples: DSP must see the actual PCM, not subclass metadata.
+        x = np.asarray(x)
+        if x.dtype.kind != "f":
+            raise ValueError("audio arrays must contain floating-point normalized samples")
+        object.__setattr__(self, "samples", x)
+        if x.ndim not in (1, 2) or not len(x) or (x.ndim == 2 and x.shape[1] not in (1, 2)):
+            raise ValueError("audio arrays must be nonempty (frames,) or (frames, 1 or 2)")
+        _validate_samples(x)
+
+    @property
+    def frames(self):
+        return len(self.samples)
+
+    @property
+    def channels(self):
+        return 1 if self.samples.ndim == 1 else self.samples.shape[1]
+
+    @property
+    def duration(self):
+        return self.frames / self.samplerate
+
+
+class _ArrayReader:
+    """Independent read-only frame cursor matching the SoundFile calls used by QC."""
+    def __init__(self, source):
+        self.source = source
+        self.samplerate = source.samplerate
+        self.frames = source.frames
+        self.channels = source.channels
+        self.pos = 0
+
+    def seek(self, frame):
+        if not 0 <= frame <= self.frames:
+            raise ValueError("audio frame offset out of range")
+        self.pos = frame
+
+    def read(self, frames=-1, dtype="float64", always_2d=False):
+        end = self.frames if frames < 0 else min(self.frames, self.pos + frames)
+        y = self.source.samples[self.pos:end].astype(dtype, copy=False)
+        self.pos = end
+        return y[:, None] if always_2d and y.ndim == 1 else y
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def _open_audio(source):
+    return _ArrayReader(source) if isinstance(source, _ArrayAudio) else sf.SoundFile(str(source))
+
+
+def _audio_info(source):
+    return source if isinstance(source, _ArrayAudio) else sf.info(str(source))
+
+
+def _read_frames(f, frames=-1, dtype="float64"):
+    # Validate in float64 before narrowing to float32 (arrays were checked in
+    # their original dtype before any conversion). This also covers file input.
+    x = f.read(frames, dtype="float64", always_2d=True)
+    _validate_samples(x)
+    return x.astype(dtype, copy=False)
+
+
+def _read_audio(source, dtype):
+    with _open_audio(source) as f:
+        return _read_frames(f, dtype=dtype), f.samplerate
 
 
 # --- cue sheet ----------------------------------------------------------------------------------------------------
@@ -211,12 +362,13 @@ def load_sheet(cues, stems=None):
         for e in sheet.get("envelopes", {}).values():
             if e.get("path") and not Path(e["path"]).is_absolute(): e["path"] = str(base / e["path"])
     else: sheet = dict(cues)
+    sheet["cues"] = [dict(c) for c in sheet.get("cues", [])]
     sheet.setdefault("cues", [])
     st = dict(sheet.get("stems") or {}); st.update(stems or {})
     for role, path in st.items():          # a stem is a cue spanning the programme, sample 0 at t = 0
         sheet["cues"].append({"id": f"stem:{role}", "role": "dialogue" if role.startswith("dialogue") else "music",
                               "class": role.split(":", 1)[1] if ":" in role else "dialogue",
-                              "start": 0.0, "end": sf.info(str(path)).duration, "file": str(path), "_stem": True})
+                              "start": 0.0, "end": _audio_info(path).duration, "file": path, "_stem": True})
     envs = {}
     for k, e in (sheet.get("envelopes") or {}).items():
         v = np.asarray(e["values"] if "values" in e else np.load(e["path"]), np.float64)
@@ -227,7 +379,16 @@ def load_sheet(cues, stems=None):
 
 # --- the pass over the mix ----------------------------------------------------------------------------------------
 def analyse(mix, sheet, th, block_s=60.0, log=None):
-    info = sf.info(str(mix)); sr, nch, n = info.samplerate, info.channels, info.frames
+    with ExitStack() as readers:
+        return _analyse(mix, sheet, th, block_s, log, readers)
+
+
+def _analyse(mix, sheet, th, block_s, log, readers):
+    info = _audio_info(mix); sr, nch, n = info.samplerate, info.channels, info.frames
+    highest = max(1681.974450955533, th.mask_band[1], th.tonal_band[1])
+    if sr / 2 <= highest:
+        raise ValueError(f"sample rate {sr} Hz must exceed twice the highest analysis frequency "
+                         f"{highest:g} Hz; use a higher sample rate or lower valid analysis bands")
     h10 = sr // FR; B = int(block_s) * FR * h10
     kw = kweight_sos(sr)
     band = butter(4, list(th.mask_band), btype="bandpass", fs=sr, output="sos")
@@ -238,7 +399,7 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
     placed = []                                 # (stem key, SoundFile, c0 sample on programme, file offset, frames, env)
     for c in cues:
         if not c.get("file"): continue
-        f = sf.SoundFile(str(c["file"]))
+        f = readers.enter_context(_open_audio(c["file"]))
         if f.samplerate != sr: raise ValueError(f"{c['file']}: {f.samplerate} Hz, mix is {sr} Hz")
         key = f"dlg:{c.get('class', 'dialogue')}" if c.get("role") == "dialogue" else "bg"
         off = int(round(c.get("file_offset", 0.0) * sr))
@@ -248,9 +409,9 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
 
     P10, PK, stemP, stemT, stemF = [], [], {k: [] for k in keys}, {k: [] for k in keys}, {k: [] for k in keys}
     tp = 0.0; t0 = time.time()
-    with sf.SoundFile(str(mix)) as fm:
+    with _open_audio(mix) as fm:
         for b0 in range(0, n, B):
-            x = fm.read(min(B, n - b0), dtype="float64", always_2d=True)
+            x = _read_frames(fm, min(B, n - b0))
             if not len(x): break
             k, zk = sosfilt(kw, x, axis=0, zi=zk)
             P10.append(frame_mean((k ** 2).sum(1), h10))
@@ -266,7 +427,7 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
                     c1 = c0 + frames
                     if c1 <= b0 or c0 >= b1: continue
                     o0, o1 = max(b0, c0), min(b1, c1)
-                    f.seek(off + o0 - c0); y = f.read(o1 - o0, dtype="float64", always_2d=True).mean(1)
+                    f.seek(off + o0 - c0); y = _read_frames(f, o1 - o0).mean(1)
                     if env is not None:
                         rate, v = env; t = np.arange(o0, o0 + len(y)) / sr * rate
                         y = y * np.interp(t, np.arange(len(v)), v)
@@ -276,11 +437,15 @@ def analyse(mix, sheet, th, block_s=60.0, log=None):
                     yt, zt[kk] = sosfilt(tband, acc[kk], zi=zt[kk]); stemT[kk].append(frame_mean(yt ** 2, h10))
                     stemF[kk].append(frame_mean(acc[kk] ** 2, h10))
             if (b0 // B) % 20 == 19 and log: log(f"  qc: {(b0 + len(x)) / sr / 60:.0f} min analysed ({time.time() - t0:.0f} s)")
-    for p in placed: p[1].close()
     cat = lambda L: np.concatenate(L) if L else np.zeros(0)
-    return dict(sr=sr, nch=nch, n=n, dur=n / sr, p10=cat(P10), pk=cat(PK), tp=tp,
-                band={k: cat(v) for k, v in stemP.items()}, tband={k: cat(v) for k, v in stemT.items()},
-                full={k: cat(v) for k, v in stemF.items()})
+    result = dict(sr=sr, nch=nch, n=n, dur=n / sr, p10=cat(P10), pk=cat(PK), tp=tp,
+                  band={k: cat(v) for k, v in stemP.items()}, tband={k: cat(v) for k, v in stemT.items()},
+                  full={k: cat(v) for k, v in stemF.items()})
+    powers = [result["p10"], result["pk"], result["tp"],
+              *result["band"].values(), *result["tband"].values(), *result["full"].values()]
+    if not all(np.isfinite(v).all() for v in powers):
+        raise ValueError("QC produced nonfinite analysis values; check samples, cue envelopes and thresholds")
+    return result
 
 
 def speech_mask(sheet, nf, sr_unused=None):
@@ -291,7 +456,7 @@ def speech_mask(sheet, nf, sr_unused=None):
         m = out.setdefault(c.get("class", "dialogue"), np.zeros(nf, bool))
         iv = c.get("speech_active")
         if iv is None and c.get("file"):
-            y, sr = sf.read(str(c["file"]), dtype="float32", always_2d=True)
+            y, sr = _read_audio(c["file"], dtype="float32")
             off = int(round(c.get("file_offset", 0.0) * sr)); a = activity(y[off:].mean(1), sr)
             i0 = int(round(c["start"] * FR)); seg = a[:max(0, min(len(a), nf - i0))]
             m[i0:i0 + len(seg)] |= seg; continue
@@ -300,9 +465,36 @@ def speech_mask(sheet, nf, sr_unused=None):
     return out
 
 
+def qc_arrays(mix, sr, cues=None, stems=None, thresholds=None,
+              log=lambda m: print(m, flush=True), block_s=60.0):
+    """QC in-memory normalized float mono/stereo samples (frames-first).
+
+    All arrays (mix, stems and cue-sheet "file" values) share the given sample
+    rate in Hz (default bands require above 8000 Hz). Paths remain supported
+    for stems and cue renders and must match the mix sample rate. Finite
+    magnitudes up to 1e12 are supported; overrange samples are not normalized.
+    Samples are not altered or written to disk.
+    """
+    if isinstance(sr, (bool, np.bool_)) or not isinstance(sr, (int, np.integer)) or sr <= 0:
+        raise ValueError("sample rate must be a positive integer in Hz")
+    sr = int(sr)
+
+    def source(value):
+        return _ArrayAudio(value, sr) if isinstance(value, np.ndarray) else value
+
+    if isinstance(cues, dict):
+        cues = dict(cues)
+        cues["cues"] = [dict(c, file=source(c["file"])) if "file" in c else dict(c)
+                        for c in cues.get("cues", [])]
+        cues["stems"] = {k: source(v) for k, v in (cues.get("stems") or {}).items()}
+    return qc(_ArrayAudio(mix, sr), cues, {k: source(v) for k, v in (stems or {}).items()},
+              thresholds, log, block_s)
+
+
 # --- the checks ---------------------------------------------------------------------------------------------------
 def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush=True), block_s=60.0):
-    th = thresholds if isinstance(thresholds, Thresholds) else Thresholds.from_dict(thresholds)
+    th = (_validate_thresholds(thresholds) if isinstance(thresholds, Thresholds)
+          else Thresholds.from_dict(thresholds))
     sheet = load_sheet(cues, stems)
     T0 = time.time(); A = analyse(mix, sheet, th, block_s, log)
     dur = float(sheet.get("duration") or A["dur"])
@@ -418,7 +610,16 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
         if m is None: continue
         n1 = min(len(A["tband"][k]), len(m)); sel = m[:n1]
         if sel.sum() < FR * 5: continue
-        met["tonal_db"][cls] = round(float(10 * np.log10(A["tband"][k][:n1][sel].sum() / (A["full"][k][:n1][sel].sum() + 1e-20))), 2)
+        band_power = float(A["tband"][k][:n1][sel].sum())
+        full_power = float(A["full"][k][:n1][sel].sum())
+        if not (math.isfinite(band_power) and math.isfinite(full_power)) or min(band_power, full_power) < 0:
+            raise ValueError("QC produced invalid tonal analysis values; check audio and cue envelopes")
+        # Explicit speech annotations or a muted/cancelled render can select
+        # frames with no measurable energy. The share is undefined, not zero dB.
+        if band_power == 0 or full_power == 0:
+            continue
+        share_db = 10 * (math.log10(band_power) - math.log10(full_power + 1e-20))
+        met["tonal_db"][cls] = round(share_db, 2)
     if len(met["tonal_db"]) >= 2:
         mean = float(np.mean(list(met["tonal_db"].values())))
         for cls, v in met["tonal_db"].items():
@@ -434,9 +635,9 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
         fo = c.get("fade_out")
         if fo is None or fo >= th.hard_stop_fade_s: continue
         if c.get("file"):              # had the material already ended before its fade began?
-            with sf.SoundFile(str(c["file"])) as f:
+            with _open_audio(c["file"]) as f:
                 fsr = f.samplerate; off = int(round(c.get("file_offset", 0.0) * fsr))
-                f.seek(off); y = f.read(int(round((c["end"] - c["start"]) * fsr)), dtype="float32", always_2d=True).mean(1)
+                f.seek(off); y = _read_frames(f, int(round((c["end"] - c["start"]) * fsr)), dtype="float32").mean(1)
             e = len(y) - int(fo * fsr); pre = y[max(0, e - fsr // 10):e]
             if len(y) > fsr and len(pre):
                 body = math.sqrt(float(np.median(frame_mean(y.astype(np.float64) ** 2, fsr // 10))) + 1e-20)
@@ -451,12 +652,12 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
     edges = sorted({round(t, 3) for c in dl for t, fd in ((c["start"], c.get("fade_in")), (c["end"], c.get("fade_out")))
                     if 0.06 < t < A["dur"] - 0.06 and (fd is None or fd < 0.05)})
     ncl = 0; sr = A["sr"]; hw = int(th.click_win_ms / 1000 * sr); rw = int(th.click_ref_ms / 1000 * sr)
-    with sf.SoundFile(str(mix)) as fm:
+    with _open_audio(mix) as fm:
         last = -1.0
         for t in edges:
             if t - last < 0.01: continue
             last = t; c0 = int(round(t * sr)) - rw - hw - 1; fm.seek(max(0, c0))
-            x = fm.read(2 * (rw + hw) + 2, dtype="float64", always_2d=True)
+            x = _read_frames(fm, 2 * (rw + hw) + 2)
             dd = np.abs(np.diff(x, axis=0)).max(1); mid = len(dd) // 2
             cen = dd[mid - hw:mid + hw + 1]; ref = np.concatenate([dd[:mid - hw], dd[mid + hw + 1:]])
             if not len(cen) or not len(ref): continue
@@ -473,6 +674,10 @@ def qc(mix, cues=None, stems=None, thresholds=None, log=lambda m: print(m, flush
     met["blocking_failures"] = sum(met["counts"][k] for k in th.blocking if k in met["counts"])
     met["events"] = ev; met["runtime_s"] = round(time.time() - T0, 1)
     probs = [f"[{e['check']}] {hms(e['t'])} {e['msg']}" for e in ev]
+    try:
+        json.dumps(met, allow_nan=False, default=float)
+    except ValueError as e:
+        raise ValueError("QC produced nonfinite report metrics; check audio, cue envelopes and thresholds") from e
     return met, probs
 
 
@@ -495,11 +700,14 @@ def main(argv=None):
                                   "an aligned dialogue stem. Cue boundaries alone do not mark speech. Supply "
                                   "speech_active as timeline word intervals to mark speech explicitly.")
     ap.add_argument("--stem", action="append", default=[], help="role=path, e.g. dialogue=dx.wav")
+    ap.add_argument("--preset", choices=("public-radio", "streaming-video"), default="public-radio",
+                    help="programme loudness/true-peak target; --thresholds overrides preset fields")
     ap.add_argument("--thresholds"); ap.add_argument("--json"); ap.add_argument("--md")
     a = ap.parse_args(argv)
-    th = Thresholds.from_dict(json.loads(Path(a.thresholds).read_text())) if a.thresholds else Thresholds()
+    th = Thresholds.from_dict(json.loads(Path(a.thresholds).read_text()) if a.thresholds else None,
+                              preset=a.preset)
     met, probs = qc(a.mix, a.cues, dict(s.split("=", 1) for s in a.stem), th)
-    if a.json: Path(a.json).write_text(json.dumps({"metrics": met, "problems": probs}, indent=1, default=float))
+    if a.json: Path(a.json).write_text(json.dumps({"metrics": met, "problems": probs}, indent=1, default=float, allow_nan=False))
     if a.md: Path(a.md).write_text(summary_md(met, probs))
     print(summary_md(met, probs) if not a.md else f"{len(probs)} problems; report {a.md}")
     return 1 if met["blocking_failures"] else 0
