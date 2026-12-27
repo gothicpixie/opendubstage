@@ -16,7 +16,8 @@ This module does the same thing offline:
 * ``early_reflections``: an ``aecho`` string of short, quickly decaying taps that gives a dry voice a small room.
 * ``median_f0``: an autocorrelation pitch estimate, used to split speakers by voice pitch.
 
-The only dependency is numpy; ``decode`` also needs an ``ffmpeg`` binary on PATH.
+The only numerical dependency is numpy; ``decode`` also needs an ``ffmpeg`` binary on PATH. The CLI uses
+SoundFile or ffmpeg/ffprobe to analyze the original sample rates and only mutually measurable bands.
 """
 from __future__ import annotations
 
@@ -30,11 +31,12 @@ HALF_OCTAVE_EQ = (125, 180, 250, 355, 500, 710, 1000, 1400, 2000, 2800, 4000, 56
 
 
 # ------------------------------------------------------------------------------------------------ audio I/O
-def decode(path, sr=48000, ss=0.0, dur=None, af=None, ffmpeg="ffmpeg"):
+def decode(path, sr=48000, ss=0.0, dur=None, af=None, ffmpeg="ffmpeg", audio_stream=None):
     """Decode a stretch of any ffmpeg-readable file, optionally through a filter chain, to mono float32 at ``sr``."""
     cmd = [ffmpeg, "-v", "error", "-ss", f"{ss:.3f}"] + (["-t", f"{dur:.3f}"] if dur else []) + ["-i", str(path)]
     chain = f"aresample={sr},aformat=sample_fmts=flt:channel_layouts=mono" + (f",{af}" if af else "")
-    p = subprocess.run(cmd + ["-af", chain, "-f", "f32le", "-ac", "1", "-"], capture_output=True, check=True)
+    mapping = ["-map", f"0:a:{audio_stream}"] if audio_stream is not None else []
+    p = subprocess.run(cmd + mapping + ["-af", chain, "-f", "f32le", "-ac", "1", "-"], capture_output=True, check=True)
     return np.frombuffer(p.stdout, dtype=np.float32).copy()
 
 
@@ -236,16 +238,52 @@ def median_f0(x, sr, fmin=70.0, fmax=400.0, frame=2048, hop=512, voicing=0.45):
 
 # ------------------------------------------------------------------------------------------------ command line
 def _mono(path, ss=0.0, dur=None):
-    """Read a file as mono float32 with soundfile; falls back to ffmpeg (``decode``) for formats it cannot read."""
+    """Decode mono at native rate; for unsupported containers probe and decode the same first audio stream."""
     try:
         import soundfile as sf
         info = sf.info(str(path))
         a = int(ss * info.samplerate)
         b = None if dur is None else a + int(dur * info.samplerate)
         x, sr = sf.read(str(path), start=a, stop=b, dtype="float32", always_2d=True)
-        return x.mean(1), sr
+        return x.mean(1, dtype=np.float64), sr
     except Exception:  # noqa: BLE001 - any soundfile failure: let ffmpeg try
-        return decode(path, 48000, ss, dur), 48000
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                                "-show_entries", "stream=sample_rate", "-of", "default=noprint_wrappers=1:nokey=1",
+                                "-i", str(path)], capture_output=True, check=True, text=True)
+        sr = int(probe.stdout.strip())
+        if sr <= 0:
+            raise ValueError("invalid native audio sample rate")
+        # Do not upsample a low-rate source and treat invented bandwidth as evidence.
+        return decode(path, sr, ss, dur, audio_stream=0), sr
+
+
+def _common_match_bands(rates, eq_freqs, nfft=4096):
+    """Longest contiguous measurable band run with a nontrivial level-free fit.
+
+    Require each complete band strictly below both Nyquists and at least one
+    analysis FFT bin in each input. Taking a contiguous run keeps the existing
+    adjacent-band smoothing meaningful even with a coarse high-rate FFT grid.
+    """
+    if any(not np.isfinite(sr) or sr <= 0 for sr in rates):
+        raise ValueError("invalid audio sample rate")
+    lo, hi = band_edges()
+    supported = hi < min(rates) / 2
+    for sr in rates:
+        bins = np.fft.rfftfreq(nfft, 1 / sr)
+        supported &= [np.any((bins >= l) & (bins < h)) for l, h in zip(lo, hi)]
+    indices = np.flatnonzero(supported)
+    groups = np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1)
+    choices = []
+    for group in groups:
+        if not len(group):
+            continue
+        centers = tuple(THIRD_OCTAVE[i] for i in group)
+        eq = tuple(f for f in eq_freqs if lo[group[0]] <= f <= hi[group[-1]] and f < min(rates) / 2)
+        if sum(200 <= c <= 6300 for c in centers) >= 2 and len(eq) >= 2:
+            choices.append((centers, eq))
+    if not choices:
+        raise ValueError("insufficient common measurable LTAS/EQ bands at the supplied sample rates")
+    return max(choices, key=lambda pair: len(pair[0]))
 
 
 def main(argv=None) -> int:
@@ -261,26 +299,60 @@ def main(argv=None) -> int:
     ap.add_argument("--all-frames", action="store_true", help="measure every frame (skip the energy speech detector)")
     ap.add_argument("--json", action="store_true", help="print gains and deviation as JSON instead")
     a = ap.parse_args(argv)
+    if not np.isfinite(a.gmax) or a.gmax < 0 or (a.protect_below is not None and
+            (not np.isfinite(a.protect_below) or a.protect_below < 0)):
+        raise SystemExit("gmax and protect-below must be finite and nonnegative")
     eqf = HALF_OCTAVE_EQ if a.half_octave else OCTAVE_EQ
-    shapes = []
+    inputs = []
     for path in (a.reference, a.source):
-        x, sr = _mono(path)
-        acc, n = ltas_power(x, sr, mask=None if a.all_frames else energy_vad)
+        try:
+            x, sr = _mono(path)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"{path}: could not decode native-rate audio: {exc}") from None
+        # The float32 decoded values are bounded, but squaring their FFT in
+        # float32 can overflow for finite samples. Analyze in float64 without
+        # changing sample values or normalizing the source.
+        x = np.asarray(x, np.float64)
+        if not np.isfinite(x).all():
+            raise SystemExit(f"{path}: nonfinite decoded audio")
+        inputs.append((path, x, sr))
+    reference_sr, source_sr = inputs[0][2], inputs[1][2]
+    try:
+        centers, eqf = _common_match_bands((reference_sr, source_sr), eqf)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    shapes = []
+    anchor = (np.asarray(centers) >= 200) & (np.asarray(centers) <= 6300)
+    for path, x, sr in inputs:
+        acc, n = ltas_power(x, sr, mask=None if a.all_frames else energy_vad, centers=centers)
         if not n:   # no level contrast (e.g. a steady bed): measure every frame instead
             import sys
             print(f"{path}: no speech-active frames found; using all frames", file=sys.stderr)
-            acc, n = ltas_power(x, sr)
+            acc, n = ltas_power(x, sr, centers=centers)
         if not n:
             raise SystemExit(f"{path}: too short to measure")
-        shapes.append(to_db(acc))
+        if not np.isfinite(acc).all() or np.any(acc < 0):
+            raise SystemExit(f"{path}: nonfinite or invalid LTAS measurement")
+        if not np.any(acc[anchor] > 1e-30):  # to_db's numerical floor is not measured energy
+            raise SystemExit(f"{path}: no measurable LTAS reference-band energy")
+        shapes.append(to_db(acc, centers=centers))
     target, before = shapes
-    g = fit_eq(before, target, eq_freqs=eqf, gmax=a.gmax, protect_below=a.protect_below)
-    after = before + eq_band_response(g, eqf)
-    if a.json:
-        print(json.dumps({"eq": eq_string(g, eqf), "gains_db": dict(zip(eqf, g.tolist())),
-                          "before": deviation(before, target), "after": deviation(after, target)}, indent=1))
-    else:
-        print(eq_string(g, eqf))
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            g = fit_eq(before, target, centers=centers, eq_freqs=eqf, gmax=a.gmax,
+                       protect_below=a.protect_below, sr=source_sr)
+            after = before + eq_band_response(g, eqf, centers=centers, sr=source_sr)
+        if not all(np.isfinite(x).all() for x in (before, target, g, after)):
+            raise ValueError("nonfinite fit")
+        report = {"eq": eq_string(g, eqf), "gains_db": dict(zip(eqf, g.tolist())),
+                  "centers_hz": list(centers), "reference_sample_rate_hz": reference_sr,
+                  "source_sample_rate_hz": source_sr,
+                  "before": deviation(before, target, centers=centers),
+                  "after": deviation(after, target, centers=centers)}
+        encoded = json.dumps(report, indent=1, allow_nan=False)
+    except (FloatingPointError, OverflowError, ValueError, np.linalg.LinAlgError):
+        raise SystemExit("invalid or nonfinite LTAS EQ fit; no recommendation produced") from None
+    print(encoded if a.json else report["eq"])
     return 0
 
 
