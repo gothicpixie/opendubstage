@@ -16,7 +16,9 @@ Two stages:
    without inventing low end. The result is RMS-matched to the input.
 
 Speech intervals come from word timings when you have them (any ASR's word list); otherwise a simple energy
-detector in the 300 Hz to 3 kHz band picks the quietest frames as gaps.
+detector in the 300 Hz to 3 kHz band picks the quietest frames as gaps. When supplied nonempty speech intervals
+leave fewer than 10 eligible gap frames, LF subtraction abstains instead of reclassifying protected speech as noise.
+This does not disable the independent optional EQ stage, and `gap_frames` reports the usable LF profile frames.
 
 API: ``memofix(x, sr, speech=None, ...) -> (y, report)``. CLI: ``opendubstage memofix IN.wav OUT.wav
 [--words WORDS.json] [--offset S] [--strength 0.6]``.
@@ -52,6 +54,9 @@ class MemoParams:
     max_boost_db: float = 3.0
     cut_only_below: float = 300.0  # Hz; the EQ may only cut below this
     eq_taps: int = 2047
+
+
+_MIN_ANNOTATED_GAP_FRAMES = 10  # minimum reliable profile when using guarded word timings
 
 
 def _frame_times(n_frames, sr, hop):
@@ -128,8 +133,10 @@ def memofix(x, sr, speech=None, p: MemoParams = MemoParams(), eq=True):
     P = np.abs(Z) ** 2
     if speech:
         sp, gap = speech_masks(tt, speech, p.gap_guard)
-        if gap.sum() < 10:
-            gap = energy_gaps(P, f)
+        if gap.sum() < _MIN_ANNOTATED_GAP_FRAMES:
+            # Explicit word protection is not optional. Quiet speech can be picked
+            # by the unannotated energy detector; never train the LF profile on it.
+            gap.fill(False)
     else:
         gap = energy_gaps(P, f)
         sp = ~gap
