@@ -275,11 +275,13 @@ class _ArrayAudio:
         x = self.samples
         if np.ma.isMaskedArray(x):
             raise ValueError("masked audio arrays are unsupported; supply explicit finite PCM samples")
-        if not isinstance(x, np.ndarray) or x.dtype.kind != "f":
+        if not isinstance(x, np.ndarray):
             raise ValueError("audio arrays must contain floating-point normalized samples")
-        # Normalize ndarray subclasses to a plain view before validation/read.
-        # DSP and validation must see the same sample values, not subclass reductions.
+        # Normalize ndarray subclasses to a plain view before inspecting dtype,
+        # shape or samples: DSP must see the actual PCM, not subclass metadata.
         x = np.asarray(x)
+        if x.dtype.kind != "f":
+            raise ValueError("audio arrays must contain floating-point normalized samples")
         object.__setattr__(self, "samples", x)
         if x.ndim not in (1, 2) or not len(x) or (x.ndim == 2 and x.shape[1] not in (1, 2)):
             raise ValueError("audio arrays must be nonempty (frames,) or (frames, 1 or 2)")

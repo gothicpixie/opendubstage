@@ -320,3 +320,37 @@ def test_plain_ndarray_view_prevents_subclass_reduction_bypass():
 def test_true_peak_requires_finite_numeric_limit(bad):
     with pytest.raises(ValueError, match="true_peak_max"):
         mixqc.Thresholds.from_dict({"true_peak_max": bad})
+
+
+class _MisreportedDtype(np.ndarray):
+    @property
+    def dtype(self):
+        return np.dtype("float64")
+
+
+@pytest.mark.parametrize("kind", ["mix", "stem", "cue"])
+@pytest.mark.parametrize("dtype", [np.int16, np.complex128])
+def test_subclass_cannot_spoof_nonfloating_pcm_dtype(kind, dtype):
+    source = _speech_like_noise()
+    invalid = np.ones(len(source), dtype=dtype)
+    if dtype is np.complex128:
+        invalid *= 1 + 2j
+    spoofed = invalid.view(_MisreportedDtype)
+    with pytest.raises(ValueError, match="floating-point normalized samples"):
+        if kind == "mix":
+            mixqc.qc_arrays(spoofed, SR, log=None)
+        elif kind == "stem":
+            mixqc.qc_arrays(source, SR, stems={"dialogue": spoofed}, log=None)
+        else:
+            mixqc.qc_arrays(source, SR, cues={"cues": [{"role": "dialogue", "start": 0, "end": 6,
+                                                         "file": spoofed}]}, log=None)
+
+
+def test_actual_float_dtype_subclass_still_valid_and_not_mutated():
+    source = _speech_like_noise()
+    before = source.copy()
+    expected, _ = mixqc.qc_arrays(source, SR, log=None)
+    actual, _ = mixqc.qc_arrays(source.view(_MisreportedDtype), SR, log=None)
+    expected.pop("runtime_s"); actual.pop("runtime_s")
+    assert actual == expected
+    np.testing.assert_array_equal(source, before)
