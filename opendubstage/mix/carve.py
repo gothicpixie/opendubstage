@@ -38,7 +38,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
+import stat
+import tempfile
 
 import numpy as np
 from scipy import fft as sfft
@@ -324,6 +327,65 @@ def band_energy_ratio_db(mus, spk, sr, intervals, band=BAND):
 
 
 # --- command line ----------------------------------------------------------------------------------------------------
+def _input_identity(path):
+    """Path and inode identity for an existing regular input (not a byte digest)."""
+    resolved = Path(path).resolve(strict=True)
+    info = resolved.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(f"carve input is not a regular file: {path}")
+    return resolved, (info.st_dev, info.st_ino)
+
+
+def _check_output(out, inputs, overwrite):
+    """Refuse input aliases and unsafe existing destinations before any write."""
+    try:
+        info = out.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None and stat.S_ISLNK(info.st_mode):
+        raise SystemExit(f"carve output must not be a symlink: {out}")
+    resolved = out.resolve()
+    if any(resolved == path for path, _ in inputs):
+        raise SystemExit("carve output must be distinct from both inputs")
+    if info is None:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(f"carve output is not a regular file: {out}")
+    if any((info.st_dev, info.st_ino) == identity for _, identity in inputs):
+        raise SystemExit("carve output must be distinct from both inputs")
+    if not overwrite:
+        raise SystemExit(f"carve output exists: {out}; choose a new path or pass --overwrite")
+
+
+def _write_derivative(out, y, sr, sources, identities, overwrite):
+    """Stage beside the destination; publish only a completed derivative.
+
+    A same-directory hard link installs a new output without clobbering a
+    competing directory entry. Explicit replacement uses rename semantics,
+    which do not follow the final destination symlink. Use trusted directories:
+    these identity checks are not a filesystem sandbox or a byte-level lock.
+    """
+    import soundfile as sf
+
+    fd, name = tempfile.mkstemp(prefix=".opendubstage-carve-", suffix=out.suffix, dir=out.parent)
+    staged = Path(name)
+    try:
+        os.close(fd)
+        sf.write(staged, y, sr, subtype="FLOAT")
+        if tuple(_input_identity(path) for path in sources) != identities:
+            raise SystemExit("carve input identity changed during processing; output not written")
+        _check_output(out, identities, overwrite)
+        if overwrite:
+            os.replace(staged, out)
+        else:
+            try:
+                os.link(staged, out)
+            except FileExistsError:
+                raise SystemExit(f"carve output appeared during processing: {out}; not replaced") from None
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def main(argv=None) -> int:
     import argparse
     import soundfile as sf
@@ -335,7 +397,12 @@ def main(argv=None) -> int:
     ap.add_argument("--band", type=float, nargs=2, default=BAND, metavar=("LO", "HI"))
     ap.add_argument("--gate-db", type=float, default=GATE_DB)
     ap.add_argument("--block-s", type=float, default=60.0, help="processing block length (bounded memory)")
+    ap.add_argument("--overwrite", action="store_true", help="replace an existing distinct regular output; never an input")
     a = ap.parse_args(argv)
+    sources = (Path(a.music).absolute(), Path(a.dialogue).absolute())
+    identities = tuple(_input_identity(path) for path in sources)
+    out = Path(a.out).absolute()
+    _check_output(out, identities, a.overwrite)
     mx, sr = sf.read(a.music, dtype="float32", always_2d=False)
     dx, sr2 = sf.read(a.dialogue, dtype="float32", always_2d=False)
     if sr != sr2:
@@ -344,7 +411,7 @@ def main(argv=None) -> int:
         dx = dx.mean(1)
     dx = dx[:len(mx)] if len(dx) >= len(mx) else np.pad(dx, (0, len(mx) - len(dx)))
     y = carve_blocks(mx, dx, sr, int(a.block_s * sr), cut_db=a.cut_db, band=tuple(a.band), gate_db=a.gate_db)
-    sf.write(a.out, y, sr, subtype="FLOAT")
+    _write_derivative(out, y, sr, sources, identities, a.overwrite)
     return 0
 
 
