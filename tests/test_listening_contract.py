@@ -1,4 +1,5 @@
 """Synthetic metadata only; no provider, media, or perception claims."""
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -15,13 +16,19 @@ TRUST = {"mock-listener": {"version": "1", "kind": "mock", "modalities": ["audio
          "mock-meter": {"version": "1", "kind": "measurement", "modalities": ["metric"]}}
 
 
+TRUSTED_SOURCE = {"sha256": SOURCE, "lineage_sha256": SOURCE, "frames": 96000,
+                  "sample_rate_hz": 48000, "channels": 2, "timeline_start_frame": 0,
+                  "consent": "local_only", "permitted_spans": [[1000, 96000]],
+                  "protected_spans": [[0, 1500]]}
+
+
 def example():
     return json.loads(MANIFEST.read_text())
 
 
-def validate(data, trust=TRUST):
+def validate(data, trust=TRUST, expected_source=TRUSTED_SOURCE):
     from opendubstage.listening import validate_manifest
-    return validate_manifest(data, expected_source_sha256=SOURCE, trusted_listeners=trust)
+    return validate_manifest(data, expected_source_sha256=SOURCE, expected_source=expected_source, trusted_listeners=trust)
 
 
 def test_golden_roundtrip_and_snapshot():
@@ -125,7 +132,9 @@ def test_cli_validation_is_read_only_and_does_not_echo_payload(tmp_path, capsys)
     manifest.write_bytes(MANIFEST.read_bytes())
     listeners = tmp_path / "listeners.json"
     listeners.write_text(json.dumps(TRUST))
-    argv = ["listening-check", str(manifest), "--source-sha256", SOURCE, "--trusted-listeners", str(listeners)]
+    expected = tmp_path / "source.json"
+    expected.write_text(json.dumps(TRUSTED_SOURCE))
+    argv = ["listening-check", str(manifest), "--source-sha256", SOURCE, "--expected-source", str(expected), "--trusted-listeners", str(listeners)]
     assert main(argv) == 0
     result = json.loads(capsys.readouterr().out)
     assert result == {"schema": "opendubstage.listening.trial/1", "manifest_sha256": validate(example()).sha256}
@@ -176,3 +185,57 @@ def test_receipt_keeps_human_model_and_mock_provenance_distinct():
         validate(data, trust)
     data["observations"][0]["listener_kind"] = "model"
     assert validate(data, trust).sha256 != validate(example()).sha256
+
+
+@pytest.mark.parametrize("field,value", [
+    ("sample_rate_hz", 1), ("timeline_start_frame", 9), ("frames", 96001),
+    ("channels", 1), ("lineage_sha256", "a" * 64),
+    ("permitted_spans", [[0, 96000]]), ("protected_spans", []),
+])
+def test_independent_source_metadata_cannot_be_relabelled(field, value):
+    data = example()
+    data["source"][field] = value
+    if field in ("sample_rate_hz", "timeline_start_frame", "frames", "channels"):
+        data["candidate"][field] = value
+    if field == "channels":
+        data["observations"][0]["channel_indices"] = [0]
+    with pytest.raises(ValueError, match="source metadata mismatch"):
+        validate(data)
+
+
+def test_forged_scope_cannot_move_edit_into_protected_window():
+    data = example()
+    data["source"].update(permitted_spans=[[0, 96000]], protected_spans=[])
+    data["observations"][0]["span"] = [0, 100]
+    data["plan"]["span"] = [0, 100]
+    with pytest.raises(ValueError, match="source metadata mismatch"):
+        validate(data)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("timeline_start_frame", False), ("channels", 2.0),
+    ("consent", "unknown"), ("sha256", CANDIDATE),
+    ("protected_spans", [[0, 1500.0]]),
+])
+def test_trusted_source_must_be_strictly_typed_and_digest_pinned(field, value):
+    expected = copy.deepcopy(TRUSTED_SOURCE)
+    expected[field] = value
+    with pytest.raises(ValueError):
+        validate(example(), expected_source=expected)
+
+
+def test_cli_requires_independent_scope_and_rejects_forged_span(tmp_path, capsys):
+    manifest = tmp_path / "trial.json"
+    data = example()
+    data["source"]["protected_spans"] = []
+    manifest.write_text(json.dumps(data))
+    expected = tmp_path / "source.json"
+    expected.write_text(json.dumps(TRUSTED_SOURCE))
+    listeners = tmp_path / "listeners.json"
+    listeners.write_text(json.dumps(TRUST))
+    argv = ["listening-check", str(manifest), "--source-sha256", SOURCE, "--trusted-listeners", str(listeners)]
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    assert exc.value.code == 2
+    assert main(argv + ["--expected-source", str(expected)]) == 2
+    assert "protected_spans" not in capsys.readouterr().err

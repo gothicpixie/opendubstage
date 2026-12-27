@@ -23,7 +23,7 @@ metadata, BWF chunks or picture sync; future renderer checks must do so.
 
 | Record | Required information and constraints |
 | --- | --- |
-| `source` | Actual byte `sha256` supplied separately by the caller; lineage digest for grouped evidence; `consent: local_only`; sorted nonoverlapping `permitted_spans` and `protected_spans`. Empty permitted list permits no observation/edit. Protected regions may intersect permitted listening spans but not proposed edits. |
+| `source` | Actual byte `sha256` pinned separately by the caller; exact source identity, lineage, consent and scope also matched to independently established source metadata; `consent: local_only`; sorted nonoverlapping `permitted_spans` and `protected_spans`. Empty permitted list permits no observation/edit. Protected regions may intersect permitted listening spans but not proposed edits. |
 | `candidate` | Null until a derivative exists; otherwise distinct byte hash, exact parent `source_sha256`, and matching timeline identity. A byte-identical candidate is the source/no-op. |
 | `brief` | Bounded text for dialogue, music, ambience, continuity and performance intent. |
 | `observations` | Unique ID, source digest, permitted frame span, sorted zero-based audio channel indices (`[]` for other modalities), evidence `audio`, `transcript`, `visual` or `metric`, listener ID/version/kind, status `observed`, `unknown` or `abstain`. Observed requires nonempty claim and finite confidence 0–1. Unknown/abstain must have null claim and confidence. Context windows can overlap. |
@@ -34,10 +34,19 @@ metadata, BWF chunks or picture sync; future renderer checks must do so.
 
 ## Trust, canonical serialization and privacy
 
-Supply the source SHA-256 from independently verified bytes, and an independent
+Supply the source SHA-256 from independently verified bytes, a separate trusted
+source-context JSON object (exactly the nine fields of `source`, including
+`sha256`, `lineage_sha256`, `frames`, `sample_rate_hz`, `channels`,
+`timeline_start_frame`, `consent`, `permitted_spans`, `protected_spans`), and an independent
 local listener registry mapping opaque ID to `version`, `kind` (`human`, `model`,
-`mock`, `measurement`) and declared `modalities` list. The manifest is untrusted;
-its kind, ID, version and modality must match the independent registry. The
+`mock`, `measurement`) and declared `modalities` list. The manifest is untrusted; its source metadata must be exactly equal to the
+separate trusted source object and both hashes must match the independently
+pinned byte digest. Strict validation of both objects prevents type coercion.
+Do not extract expected metadata from the manifest: a separate file alone
+does not establish provenance or permission. Obtain clock, lineage, consent
+and frame-region scope from independently verified local records. Missing or
+unknown consent/scope is not an authorization. The manifest's listener kind,
+ID, version and modality must match the independent registry. The
 registry itself is a trust input, not verified identity or a capability probe.
 Never construct it from provider self-attestation. In particular, a transcript
 or picture observation cannot substitute for audio evidence, and a mock transport
@@ -54,7 +63,7 @@ input to 1 MiB, and emits only schema version and manifest hash. It neither
 rewrites input nor saves anything. The canonical hash detects changes relative
 to a separately retained digest; it is not a signature, proof of chronology or
 immutable history store. #21 adds append-only ingestion and corrections with
-provenance. Retain exact canonical bytes with a recorded trusted registry version
+provenance. Retain exact canonical bytes with independently established source context and a recorded trusted registry version
 locally; do not reinterpret an existing record under changed context. Explicit
 migration to later schemas must produce a distinct digest and retain ancestry.
 
@@ -85,14 +94,22 @@ registry = {
 }
 import hashlib
 source_hash = hashlib.sha256(b"synthetic source identity").hexdigest()
-receipt = validate_manifest(fixture, expected_source_sha256=source_hash, trusted_listeners=registry)
+# Independent invented source context; do not derive this from a trial.
+expected_source = {
+    "sha256": source_hash, "lineage_sha256": source_hash,
+    "frames": 96000, "sample_rate_hz": 48000, "channels": 2,
+    "timeline_start_frame": 0, "consent": "local_only",
+    "permitted_spans": [[1000, 96000]], "protected_spans": [[0, 1500]],
+}
+receipt = validate_manifest(fixture, expected_source_sha256=source_hash,
+                            expected_source=expected_source, trusted_listeners=registry)
 print(receipt.sha256)
 ```
 
-For a locally provided manifest and independently established registry JSON:
+For a locally provided manifest and independently established source-context and registry JSON:
 
 ```sh
-opendubstage listening-check trial.json --source-sha256 "$SOURCE_SHA256" --trusted-listeners listeners.json
+opendubstage listening-check trial.json --source-sha256 "$SOURCE_SHA256" --expected-source source.json --trusted-listeners listeners.json
 ```
 
 Exit 0 validates metadata only; exit 2 rejects invalid/unreadable metadata. No

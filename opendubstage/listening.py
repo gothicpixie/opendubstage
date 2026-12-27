@@ -2,7 +2,7 @@
 
 All spans are half-open integer audio frames relative to the source start;
 channels are zero-based. Duration is exactly frames/sample_rate_hz seconds.
-The caller supplies the source digest and a listener registry independently
+The caller supplies the source digest, source metadata and listener registry independently
 of the untrusted manifest. Neither a matching digest nor a declared listener
 capability proves a recording was heard. See docs/listening-contract.md.
 """
@@ -26,6 +26,7 @@ METRIC_UNITS = {"true_peak": "dBTP", "integrated_loudness": "LUFS", "loudness_ra
 # prerequisites. V1 spectral repair carries no free-form DSP parameters.
 OPERATIONS = ("noop", "spectral_repair")
 IDENTITY = ("frames", "sample_rate_hz", "channels", "timeline_start_frame")
+SOURCE_FIELDS = IDENTITY + ("sha256", "lineage_sha256", "consent", "permitted_spans", "protected_spans")
 MAX_INT = (1 << 53) - 1  # exactly interoperable with JSON/IEEE754 consumers
 MAX_BYTES = 1 << 20  # metadata only; never embed media
 
@@ -136,26 +137,36 @@ def _listener(identifier: Any, version: Any, registry: Mapping[str, Any], *,
     return entry
 
 
+def _source(value: Any, expected_digest: str) -> dict:
+    source = _object(value, SOURCE_FIELDS, "source")
+    _identity(source)
+    _digest(source["sha256"], "source")
+    _digest(source["lineage_sha256"], "source lineage")
+    _require(source["sha256"] == expected_digest, "source digest mismatch")
+    _enum(source["consent"], ("local_only",), "consent")
+    _spans(source["permitted_spans"], source["frames"])
+    _spans(source["protected_spans"], source["frames"])
+    return source
+
+
 def validate_manifest(data: dict[str, Any], *, expected_source_sha256: str,
+                      expected_source: dict[str, Any],
                       trusted_listeners: Mapping[str, Any]) -> ValidatedManifest:
     """Validate metadata against independent local context; no I/O or execution.
 
-    The registry is a caller-supplied trust boundary, not proof of authentic
-    perception or human identity. Callers must independently verify actual bytes,
-    consent and provenance before constructing it. Never trust provider-supplied
-    registry metadata. This contract does not authorize a render or acceptance.
+    The source context and registry are caller-supplied trust boundaries, not
+    proof of authentic perception, permission or human identity. Callers must
+    independently establish byte identity, clock, lineage, consent and scope,
+    and listener provenance. Never construct either context from untrusted
+    manifest or provider assertions. This contract does not authorize a render or acceptance.
     """
     root = _object(data, ("schema", "source", "candidate", "brief", "observations", "plan", "qc",
                           "ratings", "decision"), "trial")
     _enum(root["schema"], (SCHEMA,), "schema version")
     _digest(expected_source_sha256, "expected source")
-    source = _object(root["source"], IDENTITY + ("sha256", "lineage_sha256", "consent", "permitted_spans",
-                                                "protected_spans"), "source")
-    _identity(source)
-    _digest(source["sha256"], "source")
-    _digest(source["lineage_sha256"], "source lineage")
-    _require(source["sha256"] == expected_source_sha256, "source digest mismatch")
-    _enum(source["consent"], ("local_only",), "consent")
+    trusted_source = _source(expected_source, expected_source_sha256)
+    source = _source(root["source"], expected_source_sha256)
+    _require(source == trusted_source, "source metadata mismatch")
     frames = source["frames"]
     permitted = _spans(source["permitted_spans"], frames)
     protected = _spans(source["protected_spans"], frames)
@@ -285,13 +296,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate local-only listening trial metadata (no audio or provider calls)")
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--source-sha256", required=True, help="independently verified source digest")
+    parser.add_argument("--expected-source", required=True, type=Path, help="independently established source metadata JSON")
     parser.add_argument("--trusted-listeners", required=True, type=Path, help="independent local listener registry JSON")
     args = parser.parse_args(argv)
     try:
         listeners = _load(args.trusted_listeners)
         _require(type(listeners) is dict, "invalid listener registry")
         receipt = validate_manifest(_load(args.manifest), expected_source_sha256=args.source_sha256,
-                                    trusted_listeners=listeners)
+                                    expected_source=_load(args.expected_source), trusted_listeners=listeners)
     except (OSError, ValueError, TypeError, RecursionError):
         # Do not echo user-supplied text, paths, or tokens into logs.
         print("listening-check: invalid or unreadable metadata", file=sys.stderr)
