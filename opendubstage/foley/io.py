@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .model import Cue, Decision, Interval, Layer, MusicSegment, NarrationSegment, Sequence, Still
-from .rules import CueSheet
+from .rules import CueSheet, _finite_number
 
 CUESHEET_SCHEMA = "opendubstage.foley.cuesheet/0.1"
 SEQUENCE_SCHEMA = "opendubstage.foley.sequence/0.1"
@@ -26,13 +26,16 @@ def sequence_from_dict(d: dict[str, Any]) -> Sequence:
     ids = [s.id for s in stills]
     if len(set(ids)) != len(ids):
         raise ValueError("still ids must be unique")
+    dialogue_lufs = d.get("dialogue_lufs", -24.0)
+    if not _finite_number(dialogue_lufs):
+        raise ValueError("sequence: dialogue_lufs must be a finite number")
     return Sequence(
         stills=stills,
         narration=[NarrationSegment(**n) for n in d.get("narration", [])],
         music=[MusicSegment(**m) for m in d.get("music", [])],
         live=[Interval(**x) for x in d.get("live", [])],
         silences=[Interval(**x) for x in d.get("silences", [])],
-        dialogue_lufs=float(d.get("dialogue_lufs", -24.0)),
+        dialogue_lufs=float(dialogue_lufs),
         seed=str(d.get("seed", "stillfoley")),
     )
 

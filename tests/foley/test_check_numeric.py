@@ -88,3 +88,31 @@ def test_cli_refuses_invalid_json_numeric_cue_without_ok(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "cue" in output and "at" in output and output.strip() != "ok"
     assert sheet_path.read_bytes() == before
+
+@pytest.mark.parametrize("value", [True, False, "-24", 10 ** 400, float("nan"), float("inf")])
+def test_cli_rejects_malformed_sequence_dialogue_reference(tmp_path, capsys, value):
+    _, sheet = fixture()
+    seq_path, sheet_path = tmp_path / "sequence.json", tmp_path / "cues.json"
+    seq_path.write_text(json.dumps({"stills": [{"id": "still", "start": 0, "dur": 10}],
+                                    "dialogue_lufs": value}))
+    sheet_path.write_text(json.dumps(cuesheet_to_dict(sheet)))
+    before = (seq_path.read_bytes(), sheet_path.read_bytes())
+    assert main(["foley", "check", str(seq_path), str(sheet_path)]) == 1
+    output = capsys.readouterr().out
+    assert "sequence" in output and "dialogue_lufs" in output and output.strip() != "ok"
+    assert (seq_path.read_bytes(), sheet_path.read_bytes()) == before
+
+
+@pytest.mark.parametrize("value", [True, False, "-24", 10 ** 400, float("nan"), float("inf")])
+def test_sequence_loader_does_not_coerce_invalid_dialogue_reference(value):
+    from opendubstage.foley.io import sequence_from_dict
+    with pytest.raises(ValueError, match="sequence.*dialogue_lufs"):
+        sequence_from_dict({"stills": [], "dialogue_lufs": value})
+
+
+@pytest.mark.parametrize("value", [-24, -24.125])
+def test_sequence_loader_preserves_finite_dialogue_reference(value):
+    from opendubstage.foley.io import sequence_from_dict
+    seq = sequence_from_dict({"stills": [], "dialogue_lufs": value})
+    assert seq.dialogue_lufs == value
+    assert check(CueSheet(), seq) == []

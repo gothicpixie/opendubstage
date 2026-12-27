@@ -52,7 +52,11 @@ def cmd_plan(a) -> int:
 
 
 def cmd_check(a) -> int:
-    seq, _ = load_sequence(a.sequence)
+    try:
+        seq, _ = load_sequence(a.sequence)
+    except ValueError as exc:
+        print(exc)
+        return 1
     sheet = cuesheet_from_dict(json.loads(Path(a.cuesheet).read_text()))
     errs = check(sheet, seq)
     print("\n".join(errs) if errs else "ok")
