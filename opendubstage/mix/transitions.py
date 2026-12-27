@@ -15,7 +15,7 @@ Documentary practice, applied mechanically to a cue sheet before it is mixed:
 5. Constraints: dialogue cues are never touched (so two dialogue cues never come to overlap); `total` is unchanged;
    no cue is extended past its source's length, and none is extended outside [0, total].
 
-The pass never moves a cue's sync point (`at` of live sound and of "up" music): live sound is extended with
+Invalid raw non-dialogue cue geometry (nonfinite or negative times, nonpositive core duration, or a requested span\noutside the programme) is a checker violation and a transform error. A source overrun within the programme can\nbe trimmed as before, but if trimming leaves no positive core duration the pass fails without emitting a cue sheet.\nNonrepresentable integer times are refused; raw programme and known-source bounds use exact numeric ratios so\nrounded float sums cannot hide an overrun. The CLI returns 1 for geometry errors without writing its output. This checks metadata, not actual rendered audio.\n\nThe pass never moves a cue's sync point (`at` of live sound and of "up" music): live sound is extended with
 `pre`/`post` (extra source audio before/after, as the renderer supports), and music/ambience are extended by moving
 `ss`/`at` together, which keeps every source sample at the same film time.
 
@@ -58,6 +58,7 @@ import math
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -89,21 +90,29 @@ class Settings:
 
 
 # ---------------------------------------------------------------------------------------------------------------- probe
-def _positive_duration(value) -> Optional[float]:
-    """Only a positive finite JSON number can represent a known source duration."""
+def _positive_duration(value) -> Optional[float | int]:
+    """Only a positive finite JSON number can represent a known source duration.
+
+    Preserve a validated JSON integer exactly; a float round-trip can change its
+    value, and the source-bound checker needs the original duration evidence.
+    """
     if type(value) not in (int, float):
         return None
     try:
         duration = float(value)
     except OverflowError:
         return None
-    return duration if math.isfinite(duration) and duration > 0 else None
+    if not math.isfinite(duration) or duration <= 0:
+        return None
+    return value if type(value) is int else duration
 
 
 class ProbeCache:
     """src -> positive finite duration, or None if unknown, via ffprobe.
 
-    Memoised in memory and optionally persisted as JSON. Malformed cache
+    Memoised in memory and optionally persisted as JSON. Valid finite JSON integer
+    durations retain their exact integer value, even when not exactly representable
+    as floats. Malformed cache
     roots/entries are ignored (and reprobed on demand); explicit null is a
     cached unknown, not an invalid value.
     """
@@ -122,7 +131,7 @@ class ProbeCache:
                     if value is None or duration is not None:
                         self.d[src] = duration
 
-    def __call__(self, src: str) -> Optional[float]:
+    def __call__(self, src: str) -> Optional[float | int]:
         if src not in self.d:
             v = None
             try:
@@ -230,11 +239,87 @@ def _all(cues):
     return [(k, c) for k in STEMS for c in cues.get(k, [])]
 
 
+def _nonnegative_time(value) -> Optional[float]:
+    """A finite, nonnegative JSON time; bool and coercible strings are not times."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    if type(value) is int and int(number) != value:
+        return None  # do not change exact JSON integer timing by float conversion
+    return number
+
+
+def _geometry_problems(cues: dict) -> list[str]:
+    """Raw non-dialogue geometry, before source clipping can conceal invalid spans."""
+    total = _nonnegative_time(cues.get("total"))
+    if total is None:
+        return ["total must be a finite nonnegative, exactly representable programme duration"]
+    problems = []
+    for stem, cue in _all(cues):
+        name = f"{stem} {cue.get('src', '<missing>')}"
+        times = {key: _nonnegative_time(cue.get(key, default))
+                 for key, default in (("at", None), ("dur", None), ("ss", 0),
+                                      ("pre", 0), ("post", 0))}
+        invalid = [key for key, value in times.items()
+                   if value is None or (key == "dur" and value == 0)]
+        if invalid:
+            problems.extend(f"{name}: invalid {key} (expected finite {'positive' if key == 'dur' else 'nonnegative'}, exactly representable time)"
+                            for key in invalid)
+            continue
+        at, dur, ss, pre, post = (times[key] for key in ("at", "dur", "ss", "pre", "post"))
+        end = at + dur + post
+        source_end = ss + dur + post
+        # Even when every integer is exactly representable, their sum may round.
+        # Compare requested bounds with exact ratios of the validated numbers.
+        start_exact = Fraction(at) - min(Fraction(pre), Fraction(ss))
+        end_exact = Fraction(at) + Fraction(dur) + Fraction(post)
+        if not math.isfinite(source_end) or ss + dur <= ss:
+            problems.append(f"{name}: source end must be finite and after the in-point")
+        if not math.isfinite(end) or at + dur <= at:
+            problems.append(f"{name}: programme end must be finite and after at")
+        elif start_exact < -Fraction(1, 1_000_000) or end_exact > Fraction(total) + Fraction(1, 1_000_000):
+            problems.append(f"{name}: requested audible span lies outside programme [0, total]")
+    return problems
+
+
+def _requested_source_end(cue: dict) -> Fraction:
+    return Fraction(cue.get("ss", 0)) + Fraction(cue["dur"]) + Fraction(cue.get("post", 0))
+
+
+def _source_bound_problems(cues: dict, sd) -> list[str]:
+    """Known-source bounds use exact ratios, including the existing 20ms end tolerance."""
+    problems = []
+    for stem, cue in _all(cues):
+        duration = sd(cue["src"])
+        if not duration:
+            continue
+        name = f"{stem} {Path(cue['src']).name}"
+        limit = Fraction(duration)
+        label = f"{duration}.00" if type(duration) is int else f"{duration:.2f}"
+        if Fraction(cue.get("ss", 0)) >= limit:
+            problems.append(f"{name} source in-point is at or beyond source end ({label}s)")
+        elif _requested_source_end(cue) > limit + Fraction(1, 50):
+            problems.append(f"{name} runs past its source ({label}s)")
+    return problems
+
+
+def _require_geometry(cues: dict) -> None:
+    problems = _geometry_problems(cues)
+    if problems:
+        raise ValueError("invalid transition geometry: " + "; ".join(problems))
+
+
 # --------------------------------------------------------------------------------------------------------------- pass
 def transitions(cues: dict, chapters: list, settings: Settings | None = None, src_dur=None, log: list | None = None) -> dict:
     """Return a new cue sheet with documentary transitions at every chapter boundary (see module docstring)."""
     S = settings or Settings()
     sd = _src_dur_fn(src_dur)
+    _require_geometry(cues)
     out = copy.deepcopy(cues)
     total = float(out["total"])
     B = boundaries(chapters)
@@ -248,12 +333,18 @@ def transitions(cues: dict, chapters: list, settings: Settings | None = None, sr
     # 0. a cue that asks for more than its source holds would get its fade-out placed after the audio ends (a hard
     #    stop): pull the end back inside the source so the fade lands on real audio
     for k, c in _all(out):
-        if sd(c["src"]) and c.get("ss", 0.0) + c["dur"] + c.get("post", 0.0) > sd(c["src"]) - S.src_margin + 1e-6:
-            over = c.get("ss", 0.0) + c["dur"] + c.get("post", 0.0) - (sd(c["src"]) - S.src_margin)
-            dp = min(c.get("post", 0.0), over)
-            if dp: c["post"] = round(c["post"] - dp, 3)
-            c["dur"] = round(c["dur"] - (over - dp), 3)
-            note(k, "clamped to source", Path(c["src"]).name, f"-{over:.2f}s")
+        duration = sd(c["src"])
+        if not duration:
+            continue
+        over = _requested_source_end(c) - (Fraction(duration) - Fraction(S.src_margin))
+        if over > Fraction(1, 1_000_000):
+            dp = min(Fraction(c.get("post", 0)), over)
+            if dp: c["post"] = round(float(Fraction(c["post"]) - dp), 3)
+            remaining = round(float(Fraction(c["dur"]) - (over - dp)), 3)
+            if remaining <= 0:
+                raise ValueError(f"invalid transition geometry: {k} {c['src']} has no positive duration after source clamp")
+            c["dur"] = remaining
+            note(k, "clamped to source", Path(c["src"]).name, f"-{float(over):.2f}s")
 
     # 1. music seams: one mx cue ends around where another starts
     mx = sorted(out.get("mx", []), key=lambda c: c["at"])
@@ -340,6 +431,10 @@ def transitions(cues: dict, chapters: list, settings: Settings | None = None, sr
             _set_fades(k, c, S, fo=min(S.min_fade, max(fo, e - s)))
             note(k, "min fade", Path(c["src"]).name, f"end {e:.2f}")
 
+    _require_geometry(out)
+    problems = _source_bound_problems(out, sd)
+    if problems:
+        raise ValueError("invalid transition geometry: " + "; ".join(problems))
     assert out["total"] == cues["total"]
     assert out.get("dx") == cues.get("dx")
     return out
@@ -352,7 +447,9 @@ def check_transitions(cues: dict, chapters: list, settings: Settings | None = No
     start); plus constraint violations (overlapping dialogue, a cue past its source)."""
     S = settings or Settings()
     sd = _src_dur_fn(src_dur)
-    probs = []
+    probs = _geometry_problems(cues)
+    if probs:
+        return probs
     items = [(k, c, *span(k, c, sd)) for k, c in _all(cues)]
     for b in boundaries(chapters):
         for k, c, s, e in items:
@@ -368,11 +465,7 @@ def check_transitions(cues: dict, chapters: list, settings: Settings | None = No
     for a, c in zip(d, d[1:]):
         if c["at"] < a["at"] + a["dur"] - 1e-6:
             probs.append(f"dx overlap at {c['at']:.2f}")
-    for k, c, s, e in items:
-        dur = sd(c["src"])
-        if dur and c.get("ss", 0.0) + c["dur"] + c.get("post", 0.0) > dur + 0.02:
-            probs.append(f"{k} {Path(c['src']).name} runs past its source ({dur:.2f}s)")
-    return probs
+    return probs + _source_bound_problems(cues, sd)
 
 
 def bridge_gaps(cues: dict, chapters: list, src_dur=None, overlap: float = 1.5) -> list[float]:
@@ -403,9 +496,13 @@ def main(argv=None) -> int:
     ch = json.loads(Path(a.chapters).read_text()); ch = ch["chapters"] if isinstance(ch, dict) else ch
     pc = ProbeCache(a.probe_cache)
     lg: list = []
-    before = check_transitions(cues, ch, src_dur=pc)
-    new = transitions(cues, ch, src_dur=pc, log=lg)
-    after = check_transitions(new, ch, src_dur=pc)
+    try:
+        before = check_transitions(cues, ch, src_dur=pc)
+        new = transitions(cues, ch, src_dur=pc, log=lg)
+        after = check_transitions(new, ch, src_dur=pc)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     Path(a.out).write_text(json.dumps(new, indent=1))
     print("\n".join(lg))
     print(f"check_transitions: {len(before)} before, {len(after)} after; "
