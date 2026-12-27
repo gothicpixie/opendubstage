@@ -164,3 +164,40 @@ def test_cli_does_not_write_rounded_out_of_bounds_geometry(tmp_path, capsys, at,
     assert "geometry" in capsys.readouterr().err
     assert not out.exists()
     assert [p.read_bytes() for p in (cues, chapters, cache)] == before
+
+
+def test_cache_preserves_exact_large_integer_duration_across_rewrite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from opendubstage.mix import transitions as module
+
+    cache_path = tmp_path / "cache.json"
+    exact = 2 ** 53 + 3
+    cache_path.write_text(json.dumps({SRC: exact, "unknown": None}))
+    cache = module.ProbeCache(cache_path)
+    assert type(cache(SRC)) is int and cache(SRC) == exact
+    monkeypatch.setattr(module.subprocess, "run",
+                        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout="4.25"))
+    assert cache("another-invented-source") == 4.25
+    persisted = json.loads(cache_path.read_text())
+    assert type(persisted[SRC]) is int and persisted[SRC] == exact
+    assert persisted["unknown"] is None
+    assert module.ProbeCache(cache_path)(SRC) == exact
+
+
+def test_cli_cached_lossless_integer_source_duration_never_rounds_up(tmp_path, monkeypatch):
+    from fractions import Fraction
+    from opendubstage.mix import transitions as module
+
+    cues, chapters, out, cache = [tmp_path / n for n in ("cues.json", "chapters.json", "out.json", "cache.json")]
+    exact = 2 ** 53 + 3
+    cues.write_text(json.dumps(sheet(ss=2 ** 53, dur=4)))
+    chapters.write_text(json.dumps(CH))
+    cache.write_text(json.dumps({SRC: exact}))
+    before = [p.read_bytes() for p in (cues, chapters, cache)]
+    monkeypatch.setattr(module.subprocess, "run", lambda *args, **kwargs: pytest.fail("cached fixture must not probe"))
+    assert main(["transitions", str(cues), str(chapters), str(out), "--probe-cache", str(cache)]) == 0
+    cue = json.loads(out.read_text())["amb"][0]
+    assert cue["ss"] == 2 ** 53 and cue["at"] == 1
+    assert cue["dur"] == 2.95
+    assert Fraction(cue["ss"]) + Fraction(cue["dur"]) <= Fraction(exact)
+    assert [p.read_bytes() for p in (cues, chapters, cache)] == before

@@ -90,21 +90,29 @@ class Settings:
 
 
 # ---------------------------------------------------------------------------------------------------------------- probe
-def _positive_duration(value) -> Optional[float]:
-    """Only a positive finite JSON number can represent a known source duration."""
+def _positive_duration(value) -> Optional[float | int]:
+    """Only a positive finite JSON number can represent a known source duration.
+
+    Preserve a validated JSON integer exactly; a float round-trip can change its
+    value, and the source-bound checker needs the original duration evidence.
+    """
     if type(value) not in (int, float):
         return None
     try:
         duration = float(value)
     except OverflowError:
         return None
-    return duration if math.isfinite(duration) and duration > 0 else None
+    if not math.isfinite(duration) or duration <= 0:
+        return None
+    return value if type(value) is int else duration
 
 
 class ProbeCache:
     """src -> positive finite duration, or None if unknown, via ffprobe.
 
-    Memoised in memory and optionally persisted as JSON. Malformed cache
+    Memoised in memory and optionally persisted as JSON. Valid finite JSON integer
+    durations retain their exact integer value, even when not exactly representable
+    as floats. Malformed cache
     roots/entries are ignored (and reprobed on demand); explicit null is a
     cached unknown, not an invalid value.
     """
@@ -123,7 +131,7 @@ class ProbeCache:
                     if value is None or duration is not None:
                         self.d[src] = duration
 
-    def __call__(self, src: str) -> Optional[float]:
+    def __call__(self, src: str) -> Optional[float | int]:
         if src not in self.d:
             v = None
             try:
@@ -292,10 +300,11 @@ def _source_bound_problems(cues: dict, sd) -> list[str]:
             continue
         name = f"{stem} {Path(cue['src']).name}"
         limit = Fraction(duration)
+        label = f"{duration}.00" if type(duration) is int else f"{duration:.2f}"
         if Fraction(cue.get("ss", 0)) >= limit:
-            problems.append(f"{name} source in-point is at or beyond source end ({duration:.2f}s)")
+            problems.append(f"{name} source in-point is at or beyond source end ({label}s)")
         elif _requested_source_end(cue) > limit + Fraction(1, 50):
-            problems.append(f"{name} runs past its source ({duration:.2f}s)")
+            problems.append(f"{name} runs past its source ({label}s)")
     return problems
 
 
